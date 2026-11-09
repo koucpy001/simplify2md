@@ -38,7 +38,12 @@ class BridgeTransport(
      * bridge-ready but does NOT travel through the queue itself. [reset] clears
      * the flag so a reloaded page notifies again.
      */
+    // Written on the main thread (setReadyListener / reset) and read on the
+    // JavaBridge thread (markReady): @Volatile closes the visibility gap so a
+    // cold-start shared-text flush can never be skipped by a stale read.
+    @Volatile
     var readyListener: (() -> Unit)? = null
+    @Volatile
     private var readyListenerFired = false
 
     fun registerHandler(method: String, handler: BridgeHandler) {

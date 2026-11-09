@@ -9,6 +9,8 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import io.github.koucpy001.simplify2md.bridge.BridgeException
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -187,10 +189,48 @@ class AndroidUriPermissionStore(private val resolver: ContentResolver) : UriPerm
     }
 }
 
-/** Streams the bytes behind a document URI. */
+/**
+ * Streams the bytes behind a document URI, bounded by [MAX_DOCUMENT_BYTES].
+ *
+ * An unbounded `readBytes()` lets a hostile or accidental pick (a video renamed
+ * to `.md`, a multi-GB export) materialize the whole file inside the WebView
+ * process and OOM it; the cap rejects instead, one byte over the limit.
+ */
 class AndroidDocumentContentReader(private val resolver: ContentResolver) : DocumentContentReader {
 
     override fun read(uri: String): ByteArray =
-        resolver.openInputStream(Uri.parse(uri))?.use { it.readBytes() }
+        resolver.openInputStream(Uri.parse(uri))?.use { readCapped(it, MAX_DOCUMENT_BYTES) }
             ?: throw BridgeException("document-unreadable")
+
+    companion object {
+        /** 16 MiB: generous for markdown, bounded for a WebView-process heap. */
+        const val MAX_DOCUMENT_BYTES: Long = 16L * 1024 * 1024
+
+        /** User-facing rejection for an over-cap document (status bar text). */
+        const val DOCUMENT_TOO_LARGE = "文档过大（超过 16 MB），请拆分后打开"
+    }
+}
+
+/**
+ * Reads at most [capBytes] bytes; the first byte beyond the cap rejects with
+ * [AndroidDocumentContentReader.DOCUMENT_TOO_LARGE] instead of growing the
+ * buffer. Kept as a pure `InputStream` function so the cap is JVM-testable
+ * without a `ContentResolver`.
+ */
+internal fun readCapped(input: InputStream, capBytes: Long): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var total = 0L
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        total += n
+        // Stable token + user-facing message: the transport rejects with the
+        // message (BridgeHandler.kt), so the status bar shows readable Chinese.
+        if (total > capBytes) {
+            throw BridgeException("document-too-large", AndroidDocumentContentReader.DOCUMENT_TOO_LARGE)
+        }
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
 }

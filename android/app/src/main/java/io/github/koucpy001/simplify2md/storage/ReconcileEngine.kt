@@ -111,12 +111,18 @@ class ReconcileEngine(
         val corruptHashes = mutableSetOf<String>()
 
         for (journalName in journalNames) {
-            val journal = files.read(journalName)
+            // Fail-soft per journal: a filesystem error on ONE entry (the file
+            // vanishing between list() and read(), a refused rename) must not
+            // throw out of scan() — the caller treats that as a fatal boot
+            // failure, while the remaining journals still need their questions.
+            // A read that throws is indistinguishable from an absent file here,
+            // and both are the corrupt path: the `.bak` is kept either way.
+            val journal = runCatching { files.read(journalName) }.getOrNull()
                 ?.let { SaveJournalCodec.decode(String(it, Charsets.UTF_8)) }
             if (journal == null) {
                 // Keep the bad journal (renamed) and, crucially, keep the `.bak`
                 // for manual recovery (review D6).
-                files.rename(journalName, BackupPaths.corruptName(journalName))
+                runCatching { files.rename(journalName, BackupPaths.corruptName(journalName)) }
                 corrupt.add(journalName)
                 corruptHashes.add(BackupPaths.hashOfJournal(journalName))
                 continue
@@ -125,9 +131,12 @@ class ReconcileEngine(
             val backupName = BackupPaths.backupName(journal.uri)
             when (journal.state) {
                 JournalState.WRITTEN -> {
-                    // The target was written and verified before the crash.
-                    clean(journalName, backupName)
-                    cleaned.add(journal.uri)
+                    // The target was written and verified before the crash. A
+                    // cleanup that throws leaves the pair on disk for the next
+                    // launch instead of claiming a clean it did not perform.
+                    if (runCatching { clean(journalName, backupName) }.isSuccess) {
+                        cleaned.add(journal.uri)
+                    }
                 }
 
                 JournalState.WRITING -> {
@@ -140,8 +149,9 @@ class ReconcileEngine(
                     }
                     if (fingerprint != null && fingerprint.sha256 == journal.expectedSha256) {
                         // The whole encoded result is present: the save completed.
-                        clean(journalName, backupName)
-                        cleaned.add(journal.uri)
+                        if (runCatching { clean(journalName, backupName) }.isSuccess) {
+                            cleaned.add(journal.uri)
+                        }
                     } else {
                         questions.add(
                             RecoveryQuestion(
@@ -150,7 +160,11 @@ class ReconcileEngine(
                                 backupName = backupName,
                                 actualLen = fingerprint?.len,
                                 expectedLen = journal.expectedLen,
-                                backupPresent = files.exists(backupName),
+                                // An unreadable directory entry reports "no
+                                // backup": the dialog then only offers choices
+                                // that do not depend on restoring it.
+                                backupPresent = runCatching { files.exists(backupName) }
+                                    .getOrDefault(false),
                                 defaultChoice = ReconcileDecision.defaultChoice(fingerprint?.len, journal.expectedLen),
                             ),
                         )

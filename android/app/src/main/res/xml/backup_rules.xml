@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Pre-Android-12 counterpart of data_extraction_rules.xml (lint requires both
+  while minSdk is 24). android:allowBackup="false" already disables backup on
+  these platforms; the explicit excludes state the same intent in the ruleset
+  so the two mechanisms can never disagree. See the manifest comment for why
+  nothing may roam: drafts/recents reference SAF grants that do not survive a
+  restore, and drafts would put document content into cloud backup unasked.
+-->
+<full-backup-content>
+    <exclude domain="root" />
+    <exclude domain="file" />
+    <exclude domain="database" />
+    <exclude domain="sharedpref" />
+    <exclude domain="external" />
+</full-backup-content>

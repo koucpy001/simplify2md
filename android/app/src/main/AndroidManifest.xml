@@ -11,8 +11,20 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!--
+      allowBackup=false is deliberate: the only app-private data is drafts,
+      recents and WebView preferences, all of which reference SAF URI grants
+      that do NOT survive a backup/restore — a restored install would show
+      dead recents and drafts pointing at vanished grants. Backing drafts up
+      would also copy document content into the user's cloud backup without
+      them asking. Everything reconstructible lives in the user's own files.
+      On Android 12+ allowBackup is superseded, so res/xml/data_extraction_rules.xml
+      excludes every domain for cloud backup and device transfer.
+    -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"

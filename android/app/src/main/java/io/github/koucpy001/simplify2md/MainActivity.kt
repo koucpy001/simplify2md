@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.ViewGroup
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
@@ -90,6 +91,8 @@ import kotlinx.coroutines.launch
  * draft key derivation relies on it (App.vue:421-423).
  */
 private const val APP_ASSETS_DOMAIN = "appassets.androidplatform.net"
+
+private const val TAG = "MainActivity"
 
 private val START_URL = "https://$APP_ASSETS_DOMAIN${AssetPathMapper.FRONTEND_ROUTE}/index.html"
 
@@ -291,11 +294,17 @@ class MainActivity : Activity() {
         // coroutine callback, never by blocking the main thread. `ContentResolver`
         // is already available here.
         scope.launch {
-            ReconcileCoordinator(
-                engine = ReconcileEngine(backupFs, saveIo, saveIo),
-                prompt = AndroidRecoveryPrompt(this@MainActivity),
-                onNotice = { notice -> runOnUiThread { showReconcileNotice(notice) } },
-            ).run()
+            // Fail-soft: reconciliation is a recovery aid, never a boot gate. An
+            // unexpected throw (filesystem error, prompt failure) must not kill
+            // the process nor skip setupWebView — backups stay on disk either
+            // way, and the app must still start.
+            runCatching {
+                ReconcileCoordinator(
+                    engine = ReconcileEngine(backupFs, saveIo, saveIo),
+                    prompt = AndroidRecoveryPrompt(this@MainActivity),
+                    onNotice = { notice -> runOnUiThread { showReconcileNotice(notice) } },
+                ).run()
+            }.onFailure { Log.w(TAG, "startup reconciliation failed; continuing without it", it) }
             setupWebView(root)
         }
     }
@@ -571,23 +580,38 @@ class MainActivity : Activity() {
     /**
      * Routes a launch intent through the delivery matrix (todo 18c-e). The
      * decision is pure ([IntentRouter]); this glue only extracts the payload
-     * and applies the route. Warm routes require [appEvents], which exists only
-     * after the WebView is set up — a warm intent arriving before that (the
-     * reconciliation gate) is dropped rather than crashed on.
+     * and applies the route.
+     *
+     * Extraction is wrapped: reading ANY extra unparcels the whole Bundle, and
+     * a foreign sender can put a Parcelable this ClassLoader cannot resolve —
+     * an uncaught BadParcelableException here would crash an exported Activity
+     * on launch (a repeatable local DoS). A malformed intent is ignored, never
+     * fatal.
+     *
+     * Warm routes need [appEvents], which exists only after the WebView is set
+     * up. Before that (the reconciliation gate) the intent falls back to the
+     * cold channels instead of being dropped: the WebView does not exist yet,
+     * so GetStartupFile and the ready-flush still consume both buffers.
      */
     private fun routeLaunchIntent(intent: Intent?, warmStart: Boolean) {
         if (intent == null) return
-        val payload = IntentPayload(
-            action = intent.action,
-            dataUri = intent.dataString,
-            extraText = intent.getStringExtra(Intent.EXTRA_TEXT),
-            extraStreamUri = readExtraStreamUri(intent),
-        )
+        val payload = runCatching {
+            IntentPayload(
+                action = intent.action,
+                dataUri = intent.dataString,
+                extraText = intent.getStringExtra(Intent.EXTRA_TEXT),
+                extraStreamUri = readExtraStreamUri(intent),
+            )
+        }.getOrNull() ?: return
         when (val route = IntentRouter.route(payload, warmStart)) {
             is IntentRoute.ColdFile -> startupFileGate.record(route.uri)
             is IntentRoute.ColdText -> startupTextBuffer.record(route.text)
-            is IntentRoute.WarmFile -> if (::appEvents.isInitialized) appEvents.openPath(route.uri)
-            is IntentRoute.WarmText -> if (::appEvents.isInitialized) appEvents.openText(route.text)
+            is IntentRoute.WarmFile ->
+                if (::appEvents.isInitialized) appEvents.openPath(route.uri)
+                else startupFileGate.record(route.uri)
+            is IntentRoute.WarmText ->
+                if (::appEvents.isInitialized) appEvents.openText(route.text)
+                else startupTextBuffer.record(route.text)
             IntentRoute.Ignore -> Unit
         }
     }
@@ -661,8 +685,14 @@ class MainActivity : Activity() {
      */
     override fun onResume() {
         super.onResume()
+        // The policy performs provider IO (openInputStream for canRead, a full
+        // document read for reRead). On a cloud-backed SAF document that blocks
+        // until the provider answers, so it must never run on the main thread
+        // (ANR). Every callback it fires is thread-safe off-main: emitEvent
+        // marshals evaluateJavascript to main (Bridge.kt) and the toast path
+        // already uses runOnUiThread.
         if (::foregroundRefresh.isInitialized) {
-            foregroundRefresh.onResume()
+            scope.launch(Dispatchers.IO) { foregroundRefresh.onResume() }
         }
     }
 
