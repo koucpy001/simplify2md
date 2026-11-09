@@ -693,8 +693,11 @@ func (a *App) CheckForUpdate() (UpdateInfo, error) {
 
 // versionGreaterThan reports whether latest is semantically greater than
 // current. Both sides have a leading "v" stripped before comparison;
-// missing minor/patch fields are treated as 0. A non-numeric segment on
+// missing minor/patch fields are treated as 0. A non-numeric CORE segment on
 // either side is a parse error (caller maps that to "no update").
+// Prerelease/build metadata ("-rc1", "+build") is stripped first, on both
+// platforms (android Semver.parse): a prerelease build must still compare
+// against the stable release it precedes, or its update check dies silently.
 func versionGreaterThan(latest, current string) (bool, error) {
 	la, err1 := parseSemver(latest)
 	ca, err2 := parseSemver(current)
@@ -711,7 +714,11 @@ func versionGreaterThan(latest, current string) (bool, error) {
 
 func parseSemver(v string) ([3]int, error) {
 	var nums [3]int
-	parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+	core := strings.TrimPrefix(v, "v")
+	if i := strings.IndexAny(core, "-+"); i >= 0 {
+		core = core[:i]
+	}
+	parts := strings.Split(core, ".")
 	for i := 0; i < 3; i++ {
 		if i >= len(parts) {
 			continue

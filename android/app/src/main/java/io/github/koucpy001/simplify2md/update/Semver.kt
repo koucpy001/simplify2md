@@ -8,9 +8,16 @@ class SemverException(message: String) : Exception(message)
  *
  * Both sides have a single leading `v` stripped before comparison, missing
  * minor/patch fields are treated as 0, segments beyond the third are ignored
- * (so `1.2.3.4` compares as `1.2.3`), and a non-numeric segment on either side
- * is a parse error. Callers translate that error into "no update", never into a
- * user-visible failure, so a malformed upstream tag cannot nag the user.
+ * (so `1.2.3.4` compares as `1.2.3`), and a non-numeric CORE segment on either
+ * side is a parse error. Callers translate that error into "no update", never
+ * into a user-visible failure, so a malformed upstream tag cannot nag the user.
+ *
+ * Prerelease / build metadata (`-rc1`, `+build`) is stripped from the core
+ * BEFORE parsing, on both platforms (`mdview/app.go` parseSemver): a CI
+ * prerelease build whose versionName is `0.3.0-rc1` must still compare against
+ * — and be notified about — the stable release it precedes. Without the strip
+ * the third segment fails to parse and the update check dies silently for
+ * every prerelease install.
  *
  * Segments are parsed as [Long] to match Go's 64-bit `int` (`strconv.Atoi`);
  * an overflowing segment is a parse error on both platforms.
@@ -20,7 +27,8 @@ object Semver {
     /** Parses [version] into `[major, minor, patch]`; throws [SemverException]. */
     fun parse(version: String): LongArray {
         val nums = longArrayOf(0L, 0L, 0L)
-        val parts = version.removePrefix("v").split(".")
+        val core = version.removePrefix("v").substringBefore('-').substringBefore('+')
+        val parts = core.split(".")
         for (i in 0..2) {
             if (i >= parts.size) break
             val segment = parts[i].trim()

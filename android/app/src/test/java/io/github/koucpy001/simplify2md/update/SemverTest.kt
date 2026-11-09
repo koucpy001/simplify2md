@@ -69,13 +69,19 @@ class SemverTest {
     }
 
     @Test
-    fun prereleaseSuffixIsAParseError() {
-        try {
-            Semver.greaterThan("1.2.3-beta", "1.2.3")
-            fail("prerelease segment must throw")
-        } catch (_: SemverException) {
-            // expected
-        }
+    fun prereleaseSuffixIsStrippedBeforeComparison() {
+        // A CI prerelease install (versionName "0.3.0-rc1") must still be
+        // notified about the stable release it precedes; equal numeric cores
+        // are NOT an update, and prereleases are not ordered among themselves.
+        assertTrue(Semver.greaterThan("v0.3.1", "0.3.0-rc1"))
+        assertFalse(Semver.greaterThan("v0.3.0", "0.3.0-rc2"))
+        assertFalse(Semver.greaterThan("0.3.0-rc2", "0.3.0-rc1"))
+    }
+
+    @Test
+    fun buildMetadataIsStrippedBeforeComparison() {
+        assertFalse(Semver.greaterThan("1.2.3+build.9", "1.2.3"))
+        assertTrue(Semver.greaterThan("1.2.4+build.9", "1.2.3-rc1"))
     }
 
     @Test

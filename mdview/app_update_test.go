@@ -58,6 +58,23 @@ func TestVersionGreaterThanMalformed(t *testing.T) {
 	}
 }
 
+func TestVersionGreaterThanStripsPrereleaseAndBuild(t *testing.T) {
+	// A prerelease install (versionName "0.3.0-rc1") must still see the stable
+	// release it precedes; equal numeric cores are not an update.
+	has, err := versionGreaterThan("v0.3.1", "0.3.0-rc1")
+	if err != nil || !has {
+		t.Fatalf("stable must beat a prerelease core: got has=%v err=%v", has, err)
+	}
+	has, err = versionGreaterThan("v0.3.0", "0.3.0-rc2")
+	if err != nil || has {
+		t.Fatalf("equal cores are not an update: got has=%v err=%v", has, err)
+	}
+	has, err = versionGreaterThan("1.2.4+build.9", "1.2.3-rc1")
+	if err != nil || !has {
+		t.Fatalf("build metadata must be stripped: got has=%v err=%v", has, err)
+	}
+}
+
 // --- CheckForUpdate HTTP tests ---
 
 func TestCheckForUpdateDevNoCall(t *testing.T) {
