@@ -1475,6 +1475,10 @@ function onKeydown(e: KeyboardEvent) {
       closeFind()
     } else if (exitConfirmVisible.value) {
       exitConfirmVisible.value = false
+    } else if (overflowMenuOpen.value) {
+      // The `⋯` menu is the phone-only dropdown; Esc must dismiss it like any
+      // other overlay (the scrim handles the tap-outside case).
+      overflowMenuOpen.value = false
     }
   }
 }
@@ -1611,6 +1615,11 @@ onBeforeUnmount(() => {
       <!-- D2: `⋯` overflow menu, phones only (CSS-scoped). -->
       <div class="overflow-wrap mobile-only">
         <button class="overflow-btn" :class="{ active: overflowMenuOpen }" title="更多" @click="toggleOverflowMenu">⋯</button>
+        <!-- Standard dropdown dismissal: a transparent fixed scrim sits under the
+             menu (z 60 < menu 70) and above the page, so any tap outside the menu
+             lands on the scrim and closes it. The `⋯` button is covered too, so
+             re-tapping it closes — the same outcome as toggleOverflowMenu. -->
+        <div v-if="overflowMenuOpen" class="overflow-scrim" @click="closeOverflowMenu"></div>
         <div v-if="overflowMenuOpen" class="overflow-menu">
           <button @click="saveAs(); closeOverflowMenu()">另存为</button>
           <button :class="{ active: outlineVisible }" @click="outlineVisible = !outlineVisible; closeOverflowMenu()">大纲</button>
@@ -1919,6 +1928,10 @@ html { -webkit-text-size-adjust: 100%; }
      viewport either. */
   .overflow-wrap { display: inline-flex; }
   .overflow-btn { font-size: 16px; line-height: 1; }
+  /* Tap-outside dismissal scrim (see the template): transparent, fixed, under
+     the menu's z-index 70 so the menu stays clickable while everything else —
+     including the `⋯` button itself — routes the tap to closeOverflowMenu. */
+  .overflow-scrim { position: fixed; inset: 0; z-index: 60; }
   .overflow-menu {
     position: absolute; top: calc(100% + 4px); right: 0; z-index: 70;
     display: flex; flex-direction: column; min-width: 128px;
