@@ -86,6 +86,9 @@ class AndroidImageDocumentReader(private val resolver: ContentResolver) : ImageD
 
     private fun query(uri: String): Cursor? = try {
         resolver.query(Uri.parse(uri), PROJECTION, null, null, null)
+    } catch (e: SecurityException) {
+        // v0.3.1: keep permission failures distinguishable from a missing file.
+        throw e
     } catch (_: Exception) {
         null
     }

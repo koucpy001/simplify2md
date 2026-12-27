@@ -122,6 +122,19 @@ func TestLoadImageEscapedPaths(t *testing.T) {
 	}
 }
 
+// v0.3.1: image failures carry stable tokens so the preview can distinguish
+// missing files and unsupported formats and offer an in-place retry.
+func TestLoadImageErrorTokens(t *testing.T) {
+	mdPath := makeSampleFile(t)
+	a := NewApp()
+	if _, err := a.LoadImageForSrc("images/missing.png", mdPath, ""); err == nil || !strings.HasPrefix(err.Error(), "image-missing") {
+		t.Fatalf("missing image error = %v, want image-missing prefix", err)
+	}
+	if _, err := a.LoadImageForSrc("images/figure-1.txt", mdPath, ""); err == nil || !strings.HasPrefix(err.Error(), "image-unsupported-format") {
+		t.Fatalf("unsupported image error = %v, want image-unsupported-format prefix", err)
+	}
+}
+
 // The sample fixture document is UTF-8 and must be detected as such.
 func TestDetectEncodingUTF8(t *testing.T) {
 	b, err := os.ReadFile(makeSampleFile(t))

@@ -180,7 +180,7 @@ npx tsx test-bridge-parity.ts  # 两平台 @bridge 导出集合严格相等（20
 
 Android（`android/`）：门禁即上节「构建与测试」给出的命令（`:app:testDebugUnitTest :app:lintDebug :app:assembleDebug`）；
 有签名材料时把 `:app:assembleDebug` 换成 `:app:assembleRelease`（材料缺失 + `-PrequireSigning=true` 必须 FAIL，属设计门禁）。
-要求 Kotlin 单测全部通过，lint 无错误并产出对应 APK。本轮执行 347 项单测，lint 报告 9 条警告，较原基线多 1 条，详见[优化方案](../docs/optimization-plan.md)。
+要求 Kotlin 单测全部通过，lint 无错误并产出对应 APK。v0.3.1 复跑为 349 项单测全部通过、lint 0 错误；警告逐项评估与保留原因见[优化方案](../docs/optimization-plan.md)的 P2 节。真机兼容性复测仍需连接真机按下方 `[device]` 清单执行并记录设备/版本/APK。
 
 ### 手机端断言（360×800）
 
@@ -391,7 +391,10 @@ lazySrc 匹配到新文档节点（串图 / 缓存污染）。
 
 **失败令牌**（前端 `lib/image-token.ts` 映射为中文状态栏提示，`test-token-mapping.ts` 断言）：
 `image-not-in-tree` / `image-unsupported-provider` / `image-too-large` / `image-denied` /
-`image-tree-cancelled`。映射只做**信息性**提示，不含"重试"动作——恢复由 (c) 的挂起/恢复流程驱动。
+`image-tree-cancelled`，v0.3.1 起新增可区分的 `image-missing` / `image-permission` /
+`image-unsupported-format`（桌面 Go 端同样输出这些令牌）。状态栏提示与预览占位块按
+「文件缺失 / 权限不足 / 格式不支持」分类展示，占位块提供**原地重试**按钮，重新调用
+`LoadImageForSrc`；Android 的树授权仍由 (c) 的挂起/恢复流程驱动，恢复文件或权限后重试即可重新解析。
 
 ## 更新检查（todo 15）
 

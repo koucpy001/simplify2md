@@ -9,6 +9,7 @@
 
 export type ViewMode = 'split' | 'edit' | 'preview'
 export type Theme = 'light' | 'dark'
+export type ThemeMode = 'system' | 'light' | 'dark'
 
 /**
  * D1 + D4: final view mode for this session.
@@ -56,4 +57,25 @@ export function initialTheme(input: {
   if (input.stored === 'light') return 'light'
   if (input.systemPrefersDark === true) return 'dark'
   return 'light'
+}
+
+/**
+ * v0.3.1 theme mode: an explicit v0.3.1 choice wins; otherwise a v0.3.0 stored
+ * manual choice is honoured; otherwise follow the system (the v0.3.0 default).
+ */
+export function initialThemeMode(input: {
+  stored: string | null
+  legacyStored?: string | null
+  systemPrefersDark?: boolean | null
+}): ThemeMode {
+  if (input.stored === 'system' || input.stored === 'light' || input.stored === 'dark') return input.stored
+  if (input.legacyStored === 'light' || input.legacyStored === 'dark') return input.legacyStored
+  return 'system'
+}
+
+/** Effective light/dark theme for the CSS class, given the mode and system state. */
+export function resolveTheme(mode: ThemeMode, systemPrefersDark: boolean): Theme {
+  if (mode === 'light') return 'light'
+  if (mode === 'dark') return 'dark'
+  return systemPrefersDark ? 'dark' : 'light'
 }

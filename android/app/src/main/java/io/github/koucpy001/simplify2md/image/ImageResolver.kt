@@ -16,6 +16,12 @@ object ImageTokens {
     const val DENIED = "image-denied"
     const val TREE_CANCELLED = "image-tree-cancelled"
 
+    /** v0.3.1: distinguishable failure classes for the in-place retry UI. */
+    const val MISSING = "image-missing"
+    const val PERMISSION = "image-permission"
+    const val UNSUPPORTED_FORMAT = "image-unsupported-format"
+    const val LOAD_FAILED = "image-load-failed"
+
     /** Internal: a document switch invalidated the pending request. */
     const val SUPERSEDED = "image-superseded"
 }
@@ -145,16 +151,35 @@ class RelativeImageResolver(
         val childUri = buildChildUri.build(grant.treeUri, childDocumentId)
 
         // A file moved out of the granted directory is not resolvable: return the
-        // explicit placeholder instead of letting the WebView show a broken image.
-        if (!runCatching { reader.exists(childUri) }.getOrDefault(false)) {
-            throw BridgeException(ImageTokens.NOT_IN_TREE)
+        // explicit missing placeholder instead of letting the WebView show a
+        // broken image. A revoked/directly-denied grant surfaces as permission so
+        // the preview can tell "restore access and retry" apart from "no file".
+        val exists = try {
+            reader.exists(childUri)
+        } catch (e: SecurityException) {
+            throw BridgeException(ImageTokens.PERMISSION)
+        } catch (_: Exception) {
+            false
         }
-        val size = runCatching { reader.size(childUri) }.getOrNull()
+        if (!exists) throw BridgeException(ImageTokens.MISSING)
+        val size = try {
+            reader.size(childUri)
+        } catch (e: SecurityException) {
+            throw BridgeException(ImageTokens.PERMISSION)
+        } catch (_: Exception) {
+            null
+        }
         if (size != null && size > maxBytes) throw BridgeException(ImageTokens.TOO_LARGE)
 
-        val mime = runCatching { reader.mimeType(childUri) }.getOrNull()
-            ?.takeIf { it.isNotBlank() }
-            ?: ImageMimeTypes.fromName(relative)
+        val providerMime = try {
+            reader.mimeType(childUri)
+        } catch (e: SecurityException) {
+            throw BridgeException(ImageTokens.PERMISSION)
+        } catch (_: Exception) {
+            null
+        }?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+        val mime = providerMime ?: ImageMimeTypes.fromName(relative)
+        if (!mime.startsWith("image/")) throw BridgeException(ImageTokens.UNSUPPORTED_FORMAT)
         val token = tokens.register(childUri, mime)
         return ResolvedImage(url = endpointBase + token, mime = mime)
     }

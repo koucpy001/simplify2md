@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -115,6 +116,7 @@ private val START_URL = "https://$APP_ASSETS_DOMAIN${AssetPathMapper.FRONTEND_RO
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
+    private var rendererGone = false
     private lateinit var assetLoader: WebViewAssetLoader
     private lateinit var bridge: Bridge
     private lateinit var bindings: DesktopOnlyBindings
@@ -322,6 +324,7 @@ class MainActivity : Activity() {
         webView = createWebView()
 
         bridge = Bridge(webView)
+        rendererGone = false
         webView.addJavascriptInterface(bridge, Bridge.JAVASCRIPT_INTERFACE_NAME)
         // Reject stale JS Promises before accepting new calls (relevant after
         // process recreation, when the Activity is rebuilt from scratch).
@@ -552,7 +555,37 @@ class MainActivity : Activity() {
         settings.allowFileAccessFromFileURLs = false
         settings.allowUniversalAccessFromFileURLs = false
 
-        webViewClient = AssetServingWebViewClient(assetLoader, externalLinks)
+        webViewClient = AssetServingWebViewClient(
+            assetLoader,
+            externalLinks,
+            onRendererGone = ::handleRenderProcessGone,
+        )
+    }
+
+    /**
+     * v0.3.1 lint fix (MissingOnRenderProcessGone): a dead renderer must not
+     * crash the app. Tear down the dead WebView/bridge and rebuild the page;
+     * the JS startup path then offers the latest autosaved draft for recovery
+     * (the draft store lives natively in filesDir, independent of the renderer).
+     */
+    private fun handleRenderProcessGone(failed: WebView): Boolean {
+        if (failed !== webView || rendererGone || isDestroyed) return true
+        rendererGone = true
+        Log.w(TAG, "WebView render process gone; recreating WebView")
+        val root = failed.parent as? FrameLayout
+        // The renderer is gone. Do not evaluate the normal JS reset on a dead view.
+        bridge.dispose()
+        root?.removeView(failed)
+        failed.destroy()
+        mediaTokens.clear()
+        if (isFinishing) return true
+        runCatching {
+            setupWebView(checkNotNull(root))
+        }.onFailure {
+            Log.e(TAG, "failed to recreate WebView after renderer exit", it)
+            recreate()
+        }
+        return true
     }
 
     /**
@@ -633,7 +666,7 @@ class MainActivity : Activity() {
     // A canceled event means the page dismissed a panel. Otherwise use the
     // native dirty guard, including during startup before the page is ready.
     private fun handleBackKey() {
-        if (!::webView.isInitialized) {
+        if (!::webView.isInitialized || rendererGone) {
             requestExit()
             return
         }
@@ -707,14 +740,14 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallback != null) {
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backInvokedCallback)
         }
-        if (::bridge.isInitialized) {
+        if (::bridge.isInitialized && !rendererGone) {
             bridge.onActivityDestroying()
         }
-        if (::webView.isInitialized) {
+        if (::webView.isInitialized && !rendererGone) {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
         }
-        if (::bridge.isInitialized) {
+        if (::bridge.isInitialized && !rendererGone) {
             bridge.dispose()
         }
         // Drop every media token so no stale document URI outlives the session.
@@ -729,10 +762,21 @@ class MainActivity : Activity() {
      * to the asset domain. Everything else is handed to the system browser when a
      * handler exists, and non-http(s) schemes are denied.
      */
+    // The handler below is implemented; androidx.webkit's lint detector still
+    // reports the Kotlin `: WebViewClient()` supertype call from
+    // visitConstructor (v0.3.1 evaluation), so suppress that verified false positive.
+    @SuppressLint("MissingOnRenderProcessGone")
     private class AssetServingWebViewClient(
         private val assetLoader: WebViewAssetLoader,
         private val externalLinks: ExternalLinks,
+        private val onRendererGone: (WebView) -> Boolean,
     ) : WebViewClient() {
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail?): Boolean {
+            // Returning true tells the framework the app handled the crash/OOM,
+            // so the process is not killed with an unhandled exception.
+            return onRendererGone(view)
+        }
 
         override fun shouldInterceptRequest(
             view: WebView,

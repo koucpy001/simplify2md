@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
-import { renderMarkdown, extractImageRoot, extractOutline } from './lib/markdown'
+import { renderMarkdownDocument, extractImageRoot, extractOutline, type RenderedMarkdown } from './lib/markdown'
 import { resolveRelativeMdLink } from './lib/rel-link'
 import { probeDomEnvironment } from './lib/web-env'
 import type { OutlineItem } from './lib/markdown'
@@ -34,7 +34,7 @@ import { EditorView } from '@codemirror/view'
 import { createMarkdownState, setEditorHighlight } from './lib/cm-editor'
 import { LruCache } from './lib/lru'
 import { remedyForToken, saveAsUtf8 } from './lib/encoding-token'
-import { imageStatusHint } from './lib/image-token'
+import { classifyImageFailure, imageStatusHint } from './lib/image-token'
 import { saveAction } from './lib/save-policy'
 import { baseName, selectDisplayName } from './lib/paths'
 import { decideDraftTarget, draftFilePath } from './lib/draft-binding'
@@ -47,10 +47,44 @@ import {
 import {
   initialViewMode,
   coerceViewModeForPhone,
-  initialTheme,
+  initialThemeMode,
+  resolveTheme,
   type ViewMode,
   type Theme,
+  type ThemeMode,
 } from './lib/mobile-ui'
+import {
+  DEFAULT_READING_SETTINGS,
+  READING_FONTS,
+  READING_LIMITS,
+  READING_SETTINGS_STORAGE_KEY,
+  parseReadingSettings,
+  readingSettingsCssVars,
+  serializeReadingSettings,
+  type ReadingSettings,
+} from './lib/reading-settings'
+import {
+  READING_POSITIONS_STORAGE_KEY,
+  getReadingPosition,
+  moveReadingPosition,
+  parseReadingPositions,
+  pickAnchorIndex,
+  positionKey,
+  putReadingPosition,
+  serializeReadingPositions,
+  type ReadingAnchor,
+  type ReadingPositionMap,
+} from './lib/reading-position'
+import {
+  clampLightboxState,
+  clampLightboxZoom,
+  originalLightboxZoom,
+  panLightboxBy,
+  toggleLightboxZoom,
+  wheelZoomFactor,
+  zoomLightboxAt,
+  type LightboxState,
+} from './lib/lightbox'
 
 const source = ref('')
 const filePath = ref('')
@@ -60,7 +94,6 @@ const fileNewline = ref('lf')
 // false / '' unless a binding supplies them, so shared behaviour is unchanged.
 const readonly = ref(false)
 const currentName = ref('')
-const previewHtml = ref('')
 const imageRoot = ref<string | null>(null)
 const status = ref('')
 const dirty = ref(false)
@@ -73,6 +106,9 @@ let editorView: EditorView | null = null
 // never retried, so a missing image isn't re-read from disk on every re-render.
 const imageCache = new LruCache()
 const imageInFlight = new Map<string, Promise<void>>()
+// v0.3.1: why a cached-failed image failed (keyed like imageCache) so the
+// in-place placeholder can show missing / permission / unsupported + retry.
+const imageFailures = new Map<string, string>()
 // Per-document generation for relative-image resolution (plan todo 13, D5):
 // applyLoaded bumps it on every document switch, so a late result from the
 // previous document is discarded instead of being matched by lazy id + lazySrc
@@ -80,6 +116,25 @@ const imageInFlight = new Map<string, Promise<void>>()
 let imageGeneration = 0
 let renderTimer: ReturnType<typeof setTimeout> | null = null
 let loadingFile = false
+// Pure edit mode defers the invisible preview render (v0.3.1 long-doc perf).
+let previewStale = false
+// Incremental preview DOM cache (v0.3.1): block signatures without
+// data-source-line, so an edit only replaces the changed top-level blocks and
+// keeps layout/image/copy-button state for every untouched block.
+let previewBlockSigs: string[] = []
+let previewBlockLines: number[] = []
+let pendingPreviewFullReplace = true
+// Background markdown parse (v0.3.1): edits parse off the main thread while
+// the 200ms debounce runs; stale epochs/versions are discarded before applying.
+let renderWorker: Worker | null = null
+let workerBusy = false
+let workerSeq = 0
+let workerEpoch = 0
+let workerInFlight: { epoch: number; seq: number; source: string } | null = null
+let workerPending: { epoch: number; source: string } | null = null
+let workerReadyResult: { epoch: number; source: string; rendered: RenderedMarkdown } | null = null
+let workerSyncFallback = false
+let previewDue = false
 const exitConfirmVisible = ref(false)
 const fileChangedVisible = ref(false)
 const switchConfirmVisible = ref(false)
@@ -199,7 +254,9 @@ async function confirmRecoverDraft() {
     currentFilePath: filePath.value,
   })
   loadingFile = true
-  filePath.value = draftFilePath(target)
+  const targetPath = draftFilePath(target)
+  prepareReadingPositionFor(targetPath)
+  filePath.value = targetPath
   if (target.kind === 'untitled') {
     currentName.value = ''
     readonly.value = false
@@ -208,9 +265,7 @@ async function confirmRecoverDraft() {
   // The recovered edits stay dirty so a follow-up autosave re-persists them
   // under the bound key (or 'untitled').
   markDirty()
-  imageRoot.value = extractImageRoot(info.content)
-  imageCache.clear()
-  render()
+  renderDocument()
   setTimeout(() => { loadingFile = false }, 0)
   draftRecoverInfo.value = null
   status.value = '已恢复未保存的草稿'
@@ -240,9 +295,27 @@ let draftAbandonToken = 0
 const collapsedLevels = ref<Set<number>>(new Set())
 // Reading progress (todo 7): 0..100, shown in preview/split modes.
 const progressPct = ref(0)
-// Lightbox (todo 6)
+// Per-document reading positions (v0.3.1): line anchor + fraction persisted in
+// localStorage; survives rotation, font/width changes and app restarts.
+let readingPositions: ReadingPositionMap = parseReadingPositions(
+  localStorage.getItem(READING_POSITIONS_STORAGE_KEY),
+)
+let readingAnchor: ReadingAnchor | null = null
+let readingSaveTimer: ReturnType<typeof setTimeout> | null = null
+let pendingAnchorRestore: ReadingAnchor | null = null
+let pendingScrollReset = false
+// Image lightbox (todo 6 + v0.3.1 zoom/pan/original view).
 const lightboxVisible = ref(false)
 const lightboxSrc = ref('')
+const lightboxImgEl = ref<HTMLImageElement | null>(null)
+const lightboxState = ref<LightboxState>({ zoom: 1, x: 0, y: 0 })
+const lightboxBase = ref({ width: 0, height: 0 })
+const lightboxNatural = ref({ width: 0, height: 0 })
+let lightboxPointers = new Map<number, { x: number; y: number }>()
+let lightboxDrag: { x: number; y: number; state: LightboxState } | null = null
+let lightboxPinch: { dist: number; state: LightboxState; mid: { x: number; y: number } } | null = null
+let lightboxLastTap = { t: 0, x: 0, y: 0 }
+let lightboxTouchHandledAt = 0
 // Draft recovery prompt (todo 10) — reuses the switchConfirm modal styling.
 const draftRecoverVisible = ref(false)
 const draftRecoverInfo = ref<{ key: string; content: string; name?: string } | null>(null)
@@ -289,17 +362,43 @@ const outlineVisible = ref(layoutWidth > 790 && localStorage.getItem('mdview.out
 watch(isPhone, (phone) => {
   if (phone) outlineVisible.value = false
 })
-// D5: theme follows the system when the user has never chosen; a stored
-// choice always wins; matchMedia-unavailable falls back to 'light'.
-const theme = ref<Theme>(
-  initialTheme({
-    stored: localStorage.getItem('mdview.theme'),
-    systemPrefersDark:
-      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-        ? window.matchMedia('(prefers-color-scheme: dark)').matches
-        : null,
+// D5 + v0.3.1: follow the system by default, allow a manual light/dark choice,
+// and allow switching back to system at any time. The legacy v0.3.0 stored
+// manual choice is honoured as a manual choice when no v0.3.1 mode is stored.
+const systemDarkQuery =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null
+const systemPrefersDark = ref<boolean>(systemDarkQuery ? systemDarkQuery.matches : false)
+const themeMode = ref<ThemeMode>(
+  initialThemeMode({
+    stored: localStorage.getItem('mdview.themeMode'),
+    legacyStored: localStorage.getItem('mdview.theme'),
+    systemPrefersDark: systemDarkQuery ? systemDarkQuery.matches : null,
   }),
 )
+const theme = computed<Theme>(() => resolveTheme(themeMode.value, systemPrefersDark.value))
+const themeLabel = computed(() => (theme.value === 'dark' ? '亮色' : '暗色'))
+function toggleTheme() {
+  themeMode.value = theme.value === 'dark' ? 'light' : 'dark'
+}
+function followSystemTheme() {
+  themeMode.value = 'system'
+}
+
+// v0.3.1 reading settings: font / size / line height / body width.
+const readingSettings = ref<ReadingSettings>(
+  parseReadingSettings(localStorage.getItem(READING_SETTINGS_STORAGE_KEY)),
+)
+const readingSettingsVisible = ref(false)
+const readingStyle = computed(() => readingSettingsCssVars(readingSettings.value))
+function openReadingSettings() {
+  closeMenu()
+  readingSettingsVisible.value = true
+}
+function resetReadingSettings() {
+  readingSettings.value = { ...DEFAULT_READING_SETTINGS }
+}
 const outline = ref<OutlineItem[]>([])
 let scrollLockUntil = 0
 
@@ -315,8 +414,27 @@ watch(viewMode, (v) => {
   try { localStorage.setItem('mdview.viewMode', v) } catch { /* ignore */ }
   // Coming back from display:none the editor must re-measure its layout.
   if (v !== 'preview' && editorView) nextTick(() => editorView?.requestMeasure())
-  if (v === 'preview') nextTick(() => {
-    if (previewEl.value) rememberReadingPosition(previewEl.value)
+  // Deferred preview in pure edit mode: flush it before the preview is shown.
+  if (v === 'edit') {
+    if (renderTimer) {
+      clearTimeout(renderTimer)
+      renderTimer = null
+    }
+    previewDue = false
+    workerReadyResult = null
+    workerSyncFallback = false
+    if (previewStale) {
+      computeStats(source.value)
+      outline.value = extractOutline(source.value)
+    }
+  } else if (previewStale) {
+    render()
+  }
+  if (v !== 'edit') nextTick(() => {
+    const pv = previewEl.value
+    if (!pv) return
+    if (readingAnchor) restoreReadingAnchor(pv, readingAnchor)
+    else if (v === 'preview') rememberReadingPosition(pv)
   })
 })
 watch(outlineVisible, (v) => {
@@ -337,10 +455,16 @@ function onWindowResize() {
     nextTick(restoreReadingPosition)
   }
 }
+watch(themeMode, (v) => {
+  try { localStorage.setItem('mdview.themeMode', v) } catch { /* ignore */ }
+})
 watch(theme, (v) => {
-  try { localStorage.setItem('mdview.theme', v) } catch { /* ignore */ }
   if (editorView) setEditorHighlight(editorView, v === 'dark')
 })
+watch(readingSettings, (v) => {
+  try { localStorage.setItem(READING_SETTINGS_STORAGE_KEY, serializeReadingSettings(v)) } catch { /* ignore */ }
+  nextTick(restoreReadingPosition)
+}, { deep: true })
 
 const menu = ref<'recent' | 'more' | null>(null)
 const menuPanel = ref<HTMLElement | null>(null)
@@ -373,7 +497,6 @@ const saveError = ref('')
 const retryAs = ref(false)
 const fileSuffix = computed(() => displayPath.value.match(/\.[^./]{1,10}$/)?.[0] || '')
 const saveLabel = computed(() => saving.value ? '保存中…' : dirty.value ? '未保存' : filePath.value ? '已保存' : '')
-const themeLabel = computed(() => theme.value === 'dark' ? '亮色' : '暗色')
 
 // D3: on a phone the outline is an overlay drawer; clicking an entry closes it
 // so the reader lands back on the content. Desktop keeps the docked column.
@@ -423,6 +546,7 @@ watch(findText, () => {
 
 function openFind() {
   closeMenu()
+  readingSettingsVisible.value = false
   findVisible.value = true
   computeMatches()
   nextTick(() => {
@@ -687,8 +811,20 @@ function editorState(text: string) {
   return createMarkdownState(text, theme.value === 'dark', (t) => { source.value = t })
 }
 
+// Relative images are bound to both the document location and the YAML root.
+// Replacing those bindings also invalidates already hydrated, retained blocks.
+function resetDocumentImages(root: string | null) {
+  imageRoot.value = root
+  imageGeneration++
+  imageObserver?.disconnect()
+  imageInFlight.clear()
+  imageCache.clear()
+  imageFailures.clear()
+  pendingPreviewFullReplace = true
+}
+
 function loadEditorDocument(text: string) {
-  readingAnchor = null
+  resetDocumentImages(extractImageRoot(text))
   saveError.value = ''
   status.value = ''
   closeMenu()
@@ -703,6 +839,7 @@ function applyLoaded(r: OpenResultLike) {
   // Discard the previous draft only after the picker and read succeeded.
   if (dirty.value) abandonDraftFor(filePath.value)
   loadingFile = true
+  prepareReadingPositionFor(r.path)
   filePath.value = r.path
   loadEditorDocument(r.content)
   fileEnc.value = r.encoding || 'utf-8'
@@ -713,15 +850,9 @@ function applyLoaded(r: OpenResultLike) {
   // both at their defaults (false / '').
   readonly.value = r.readonly === true
   currentName.value = r.name || ''
-  imageRoot.value = extractImageRoot(r.content)
-  // Document switch: bump the generation and drop the previous document's
-  // in-flight image fetches so their late results are discarded (todo 13 D5).
-  imageGeneration += 1
-  imageInFlight.clear()
-  imageCache.clear()
   markClean()
   refreshRecents()
-  render()
+  renderDocument()
   setTimeout(() => { loadingFile = false }, 0)
 }
 
@@ -774,14 +905,13 @@ function cancelSwitch() {
 function applyOpenText(payload: OpenTextPayload) {
   if (dirty.value) abandonDraftFor(filePath.value)
   loadingFile = true
+  prepareReadingPositionFor(payload.filePath)
   filePath.value = payload.filePath
   currentName.value = ''
   readonly.value = false
   loadEditorDocument(payload.content)
   markDirty()
-  imageRoot.value = extractImageRoot(payload.content)
-  imageCache.clear()
-  render()
+  renderDocument()
   setTimeout(() => { loadingFile = false }, 0)
 }
 
@@ -830,7 +960,16 @@ async function writeDocument(asNew: boolean) {
 async function finalizeSaveAs(p: string) {
   // The untitled draft (if any) is now superseded by the real file.
   const oldPath = filePath.value
+  persistReadingPositionNow()
+  if (oldPath !== p) {
+    readingPositions = moveReadingPosition(readingPositions, positionKey(oldPath), positionKey(p))
+    saveReadingPositions()
+  }
   filePath.value = p
+  if (oldPath !== p) {
+    resetDocumentImages(extractImageRoot(source.value))
+    renderDocument()
+  }
   markClean()
   abandonDraftFor(p)
   if (oldPath) abandonDraftFor(oldPath)
@@ -899,6 +1038,7 @@ function confirmExit() {
   // "不保存退出" abandons the current doc's content: clear its draft first
   // (todo 10c). Note the button semantics: the exit modal's 不保存退出 calls
   // this, so abandon before handing control to the Go side.
+  flushCurrentReadingPosition()
   abandonDraftFor(filePath.value)
   ConfirmExit()
 }
@@ -978,8 +1118,7 @@ function onPreviewClick(e: MouseEvent) {
   if (img) {
     if (img.dataset.lazy || !img.getAttribute('src')) return
     e.preventDefault()
-    lightboxSrc.value = img.src
-    lightboxVisible.value = true
+    openLightbox(img)
     return
   }
   // (3) Links.
@@ -1028,28 +1167,324 @@ function onPreviewClick(e: MouseEvent) {
   }
 }
 
+// ---- lightbox (zoom / pan / original view) ----
+function lightboxViewSize() {
+  return { width: window.innerWidth, height: window.innerHeight }
+}
+
+function lightboxImageStyle() {
+  const s = lightboxState.value
+  return { transform: `translate(${s.x}px, ${s.y}px) scale(${s.zoom})` }
+}
+
+const lightboxPct = computed(() => {
+  const base = lightboxBase.value.width
+  const natural = lightboxNatural.value.width
+  const zoom = lightboxState.value.zoom
+  if (!base || !natural) return Math.round(zoom * 100)
+  return Math.round(((zoom * base) / natural) * 100)
+})
+
+function measureLightboxImage() {
+  const img = lightboxImgEl.value
+  if (!img) return
+  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+    lightboxNatural.value = { width: img.naturalWidth, height: img.naturalHeight }
+  }
+  const rect = img.getBoundingClientRect()
+  const zoom = lightboxState.value.zoom || 1
+  if (rect.width > 0 && rect.height > 0) {
+    lightboxBase.value = { width: rect.width / zoom, height: rect.height / zoom }
+  }
+}
+
+function onLightboxImgLoad() {
+  measureLightboxImage()
+  // Clamp any pending pan/zoom to the measured image box.
+  lightboxState.value = clampLightboxState(
+    lightboxState.value,
+    lightboxBase.value,
+    lightboxViewSize(),
+  )
+}
+
+function openLightbox(img: HTMLImageElement) {
+  // Record the original document position implicitly: the overlay is fixed and
+  // never scrolls the preview, so closing restores the same reading position.
+  lightboxSrc.value = img.src
+  lightboxState.value = { zoom: 1, x: 0, y: 0 }
+  lightboxBase.value = { width: 0, height: 0 }
+  lightboxNatural.value = {
+    width: img.naturalWidth || 0,
+    height: img.naturalHeight || 0,
+  }
+  lightboxPointers = new Map()
+  lightboxDrag = null
+  lightboxPinch = null
+  lightboxLastTap = { t: 0, x: 0, y: 0 }
+  lightboxVisible.value = true
+  nextTick(measureLightboxImage)
+}
+
 function closeLightbox() {
   lightboxVisible.value = false
   lightboxSrc.value = ''
+  lightboxState.value = { zoom: 1, x: 0, y: 0 }
+  lightboxPointers = new Map()
+  lightboxDrag = null
+  lightboxPinch = null
 }
 
-// Render markdown -> HTML, preserving preview scroll across re-renders,
-// then load local images via Go (with a cache so typing stays cheap).
-function render() {
-  const el = previewEl.value
-  const st = el ? el.scrollTop : 0
-  try {
-    previewHtml.value = renderMarkdown(source.value)
-    outline.value = extractOutline(source.value)
-    if (loadingFile) activeOutlineLine.value = outline.value[0]?.line || 0
-    computeStats(source.value)
-  } catch (e: unknown) {
-    // Keep the previous preview intact so the user doesn't lose context; just
-    // surface a short, non-fatal error in the status bar.
-    status.value = '渲染出错: ' + (e instanceof Error ? e.message : String(e))
+function zoomLightboxBy(factor: number) {
+  const base = lightboxBase.value
+  if (!base.width) return
+  const view = lightboxViewSize()
+  lightboxState.value = zoomLightboxAt(
+    lightboxState.value,
+    clampLightboxZoom(lightboxState.value.zoom * factor),
+    { x: view.width / 2, y: view.height / 2 },
+    base,
+    view,
+  )
+}
+
+function resetLightbox() {
+  lightboxState.value = { zoom: 1, x: 0, y: 0 }
+}
+
+function viewLightboxOriginal() {
+  const base = lightboxBase.value
+  const natural = lightboxNatural.value
+  if (!base.width || !natural.width) return
+  const view = lightboxViewSize()
+  lightboxState.value = zoomLightboxAt(
+    lightboxState.value,
+    originalLightboxZoom(natural, base),
+    { x: view.width / 2, y: view.height / 2 },
+    base,
+    view,
+  )
+}
+
+function onLightboxWheel(e: WheelEvent) {
+  const base = lightboxBase.value
+  if (!base.width) return
+  const view = lightboxViewSize()
+  lightboxState.value = zoomLightboxAt(
+    lightboxState.value,
+    lightboxState.value.zoom * wheelZoomFactor(e.deltaY),
+    { x: e.clientX, y: e.clientY },
+    base,
+    view,
+  )
+}
+
+function onLightboxDblClick(e: MouseEvent) {
+  // Touch double-tap is detected in pointerup; ignore the synthetic dblclick
+  // WebView may emit right after it.
+  if (Date.now() - lightboxTouchHandledAt < 500) return
+  const base = lightboxBase.value
+  if (!base.width) return
+  lightboxState.value = toggleLightboxZoom(
+    lightboxState.value,
+    { x: e.clientX, y: e.clientY },
+    base,
+    lightboxViewSize(),
+  )
+}
+
+function onLightboxPointerDown(e: PointerEvent) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId) } catch { /* ignore */ }
+  lightboxPointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+  if (lightboxPointers.size === 1) {
+    lightboxDrag = { x: e.clientX, y: e.clientY, state: { ...lightboxState.value } }
+    lightboxPinch = null
+  } else if (lightboxPointers.size === 2) {
+    const pts = [...lightboxPointers.values()]
+    lightboxPinch = {
+      dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
+      state: { ...lightboxState.value },
+      mid: { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 },
+    }
+    lightboxDrag = null
+  }
+}
+
+function onLightboxPointerMove(e: PointerEvent) {
+  if (!lightboxPointers.has(e.pointerId)) return
+  lightboxPointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+  const base = lightboxBase.value
+  if (!base.width) return
+  const view = lightboxViewSize()
+  if (lightboxPointers.size >= 2 && lightboxPinch) {
+    const pts = [...lightboxPointers.values()]
+    const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+    if (lightboxPinch.dist <= 0) return
+    lightboxState.value = zoomLightboxAt(
+      lightboxPinch.state,
+      lightboxPinch.state.zoom * (dist / lightboxPinch.dist),
+      lightboxPinch.mid,
+      base,
+      view,
+    )
+  } else if (lightboxPointers.size === 1 && lightboxDrag) {
+    lightboxState.value = panLightboxBy(
+      lightboxDrag.state,
+      e.clientX - lightboxDrag.x,
+      e.clientY - lightboxDrag.y,
+      base,
+      view,
+    )
+  }
+}
+
+function onLightboxPointerUp(e: PointerEvent) {
+  lightboxPointers.delete(e.pointerId)
+  if (lightboxPointers.size === 0) {
+    if (e.pointerType !== 'mouse') {
+      const now = Date.now()
+      if (
+        now - lightboxLastTap.t < 320 &&
+        Math.hypot(e.clientX - lightboxLastTap.x, e.clientY - lightboxLastTap.y) < 30
+      ) {
+        const base = lightboxBase.value
+        if (base.width) {
+          lightboxState.value = toggleLightboxZoom(
+            lightboxState.value,
+            { x: e.clientX, y: e.clientY },
+            base,
+            lightboxViewSize(),
+          )
+        }
+        lightboxTouchHandledAt = now
+        lightboxLastTap = { t: 0, x: 0, y: 0 }
+      } else {
+        lightboxLastTap = { t: now, x: e.clientX, y: e.clientY }
+      }
+    }
+    lightboxDrag = null
+    lightboxPinch = null
+  } else if (lightboxPointers.size === 1) {
+    const p = [...lightboxPointers.values()][0]
+    lightboxDrag = { x: p.x, y: p.y, state: { ...lightboxState.value } }
+    lightboxPinch = null
+  }
+}
+
+function blockSignature(block: string): string {
+  return block.replace(/\sdata-source-line="\d+"/g, '')
+}
+
+function blockLine(block: string): number {
+  const m = /data-source-line="(\d+)"/.exec(block)
+  return m ? parseInt(m[1], 10) || 0 : 0
+}
+
+// The footnote plugin emits <hr> + <section> from one token group; split that
+// one group into element-sized blocks so block indices match preview children.
+function expandBlockStrings(blocks: string[]): string[] {
+  const out: string[] = []
+  for (const block of blocks) {
+    if (block.includes('class="footnotes-sep"') || block.includes('class="footnotes"')) {
+      const tpl = document.createElement('template')
+      tpl.innerHTML = block
+      for (const el of Array.from(tpl.content.children)) out.push(el.outerHTML)
+    } else {
+      out.push(block)
+    }
+  }
+  return out
+}
+
+function shiftSourceLines(node: Element, delta: number) {
+  const shift = (el: Element) => {
+    const line = parseInt(el.getAttribute('data-source-line') || '0', 10)
+    if (line > 0) el.setAttribute('data-source-line', String(line + delta))
+  }
+  if (node.hasAttribute('data-source-line')) shift(node)
+  node.querySelectorAll('[data-source-line]').forEach(shift)
+}
+
+// Diff the rendered blocks against the previous ones. Only the changed middle
+// range is parsed/replaced, so typing in one paragraph avoids rebuilding and
+// re-laying-out the whole preview (v0.3.1 1 MiB edit latency).
+function updatePreviewDom(rendered: RenderedMarkdown, forceFull: boolean) {
+  const root = previewEl.value
+  if (!root) {
+    pendingPreviewFullReplace = false
     return
   }
+  if ('html' in rendered) {
+    // Raw-HTML documents keep the full sanitized path (full replace).
+    root.innerHTML = rendered.html
+    previewBlockSigs = []
+    previewBlockLines = []
+    pendingPreviewFullReplace = false
+    return
+  }
+  const blocks = expandBlockStrings(rendered.blocks)
+  const newSigs = blocks.map(blockSignature)
+  const newLines = blocks.map(blockLine)
+  const oldNodes = Array.from(root.children)
+  const canPatch =
+    !forceFull && oldNodes.length === previewBlockSigs.length && previewBlockSigs.length > 0
+  if (!canPatch) {
+    root.innerHTML = blocks.join('')
+    previewBlockSigs = newSigs
+    previewBlockLines = newLines
+    pendingPreviewFullReplace = false
+    return
+  }
+  const oldSigs = previewBlockSigs
+  const oldLines = previewBlockLines
+  const oldLen = oldSigs.length
+  const newLen = newSigs.length
+  let prefix = 0
+  while (prefix < oldLen && prefix < newLen && oldSigs[prefix] === newSigs[prefix]) prefix++
+  let suffix = 0
+  while (
+    suffix < oldLen - prefix &&
+    suffix < newLen - prefix &&
+    oldSigs[oldLen - 1 - suffix] === newSigs[newLen - 1 - suffix]
+  ) suffix++
+  const shiftKept = (oi: number, ni: number) => {
+    if (oldLines[oi] > 0 && newLines[ni] > 0 && oldLines[oi] !== newLines[ni]) {
+      shiftSourceLines(oldNodes[oi], newLines[ni] - oldLines[oi])
+    }
+  }
+  for (let i = 0; i < prefix; i++) shiftKept(i, i)
+  for (let k = 0; k < suffix; k++) shiftKept(oldLen - 1 - k, newLen - 1 - k)
+  const oldMidStart = prefix
+  const oldMidEnd = oldLen - suffix
+  const newMidStart = prefix
+  const newMidEnd = newLen - suffix
+  const refNode = oldMidEnd < oldLen ? oldNodes[oldMidEnd] : null
+  for (let i = oldMidStart; i < oldMidEnd; i++) root.removeChild(oldNodes[i])
+  if (newMidEnd > newMidStart) {
+    const frag = document.createDocumentFragment()
+    for (let i = newMidStart; i < newMidEnd; i++) {
+      const tpl = document.createElement('template')
+      tpl.innerHTML = blocks[i]
+      frag.appendChild(tpl.content)
+    }
+    root.insertBefore(frag, refNode && refNode.parentNode === root ? refNode : null)
+  }
+  previewBlockSigs = newSigs
+  previewBlockLines = newLines
+  pendingPreviewFullReplace = false
+}
+
+function commitRenderedPreview(rendered: RenderedMarkdown, previousScroll: number) {
+  const root = extractImageRoot(source.value)
+  if (root !== imageRoot.value) resetDocumentImages(root)
+  updatePreviewDom(rendered, pendingPreviewFullReplace)
+  previewStale = false
+  outline.value = extractOutline(source.value)
+  if (loadingFile) activeOutlineLine.value = outline.value[0]?.line || 0
+  computeStats(source.value)
   nextTick(() => {
+    const el = previewEl.value
     el?.querySelectorAll('table').forEach(table => {
       if (table.parentElement?.classList.contains('table-scroll')) return
       const wrap = document.createElement('div')
@@ -1058,8 +1493,19 @@ function render() {
       wrap.appendChild(table)
     })
     if (el) {
-      el.scrollTop = st
-      if (viewMode.value === 'preview') rememberReadingPosition(el)
+      if (pendingAnchorRestore) {
+        restoreReadingAnchor(el, pendingAnchorRestore)
+        readingAnchor = pendingAnchorRestore
+        pendingAnchorRestore = null
+        pendingScrollReset = false
+      } else if (pendingScrollReset) {
+        el.scrollTop = 0
+        pendingScrollReset = false
+        if (viewMode.value !== 'edit') rememberReadingPosition(el)
+      } else {
+        el.scrollTop = previousScroll
+        if (viewMode.value !== 'edit') rememberReadingPosition(el)
+      }
     }
     // Order matters: mermaid replaces <pre> blocks, so it MUST run (awaited)
     // before copy buttons are injected, and both before images resolve.
@@ -1074,6 +1520,166 @@ function render() {
       marks?.forEach((m, i) => m.classList.toggle('find-current', i === matchIndex.value))
     }
   })
+}
+
+function renderError(e: unknown) {
+  // Keep the previous preview intact so the user doesn't lose context; just
+  // surface a short, non-fatal error in the status bar.
+  status.value = '渲染出错: ' + (e instanceof Error ? e.message : String(e))
+}
+
+// Synchronous full render: document open/switch, mode switch from edit, and
+// the worker-unavailable/raw-HTML fallbacks.
+function render() {
+  if (renderTimer) {
+    clearTimeout(renderTimer)
+    renderTimer = null
+  }
+  previewDue = false
+  workerReadyResult = null
+  workerSyncFallback = false
+  const el = previewEl.value
+  const st = el ? el.scrollTop : 0
+  try {
+    commitRenderedPreview(renderMarkdownDocument(source.value), st)
+  } catch (e: unknown) {
+    renderError(e)
+  }
+}
+
+// ---- worker-backed preview for split/preview edits (v0.3.1) ----
+function ensureRenderWorker(): Worker | null {
+  if (renderWorker) return renderWorker
+  try {
+    renderWorker = new Worker(new URL('./lib/markdown.worker.ts', import.meta.url), {
+      type: 'module',
+    })
+    renderWorker.onmessage = (ev: MessageEvent) => onRenderWorkerMessage(ev.data)
+    renderWorker.onerror = () => {
+      renderWorker?.terminate()
+      renderWorker = null
+      workerBusy = false
+      workerInFlight = null
+      workerPending = null
+      workerReadyResult = null
+      if (viewMode.value !== 'edit' && previewStale) render()
+    }
+    return renderWorker
+  } catch {
+    return null
+  }
+}
+
+function startWorkerJob(worker: Worker, sourceText: string) {
+  const seq = ++workerSeq
+  workerBusy = true
+  workerInFlight = { epoch: workerEpoch, seq, source: sourceText }
+  worker.postMessage({ epoch: workerEpoch, seq, source: sourceText })
+}
+
+function startPendingWorkerIfAny() {
+  if (workerBusy || !renderWorker) return
+  if (workerPending && workerPending.epoch === workerEpoch) {
+    const pending = workerPending
+    workerPending = null
+    startWorkerJob(renderWorker, pending.source)
+  }
+}
+
+function queueWorkerParse(sourceText: string) {
+  const worker = ensureRenderWorker()
+  if (!worker) {
+    // Worker unavailable: fall back to the debounced synchronous render.
+    if (renderTimer) clearTimeout(renderTimer)
+    renderTimer = setTimeout(() => {
+      renderTimer = null
+      previewDue = true
+      if (previewStale && viewMode.value !== 'edit') render()
+    }, 200)
+    return
+  }
+  if (workerBusy) {
+    workerPending = { epoch: workerEpoch, source: sourceText }
+    return
+  }
+  startWorkerJob(worker, sourceText)
+}
+
+function onRenderWorkerMessage(msg: {
+  epoch: number
+  seq: number
+  rendered?: RenderedMarkdown | { rawHtml: true }
+  error?: string
+}) {
+  const inFlight = workerInFlight
+  if (!inFlight || msg.seq !== inFlight.seq) return
+  workerBusy = false
+  workerInFlight = null
+  if (msg.epoch !== workerEpoch || inFlight.epoch !== workerEpoch) {
+    startPendingWorkerIfAny()
+    return
+  }
+  if (workerPending && workerPending.epoch === workerEpoch) {
+    const pending = workerPending
+    workerPending = null
+    if (pending.source !== inFlight.source) {
+      if (renderWorker) startWorkerJob(renderWorker, pending.source)
+      return
+    }
+  }
+  if (msg.error) {
+    workerSyncFallback = true
+    if (previewDue) render()
+    return
+  }
+  const rendered = msg.rendered
+  if (!rendered) return
+  if ('rawHtml' in rendered) {
+    // Raw HTML documents take the sanitized full-document path on the main thread.
+    workerSyncFallback = true
+    if (previewDue) render()
+    return
+  }
+  workerReadyResult = { epoch: workerEpoch, source: inFlight.source, rendered }
+  tryCommitWorkerResult()
+}
+
+function tryCommitWorkerResult() {
+  if (!previewDue || viewMode.value === 'edit') return
+  if (workerSyncFallback) {
+    workerSyncFallback = false
+    render()
+    return
+  }
+  const ready = workerReadyResult
+  if (!ready) return
+  if (ready.epoch !== workerEpoch || ready.source !== source.value) {
+    workerReadyResult = null
+    return
+  }
+  workerReadyResult = null
+  previewDue = false
+  const el = previewEl.value
+  const st = el ? el.scrollTop : 0
+  try {
+    commitRenderedPreview(ready.rendered, st)
+  } catch (e: unknown) {
+    renderError(e)
+  }
+}
+
+// Load-path render: in pure edit mode the preview is invisible, so only the
+// outline + stats are refreshed and the full markdown render is deferred until
+// the preview/split mode is shown (v0.3.1 long-document latency).
+function renderDocument() {
+  if (viewMode.value === 'edit') {
+    computeStats(source.value)
+    outline.value = extractOutline(source.value)
+    if (loadingFile) activeOutlineLine.value = outline.value[0]?.line || 0
+    previewStale = true
+    return
+  }
+  render()
 }
 
 // ---- mermaid (todo 5) ----
@@ -1217,20 +1823,53 @@ function resolveImages() {
   }
   const pending: HTMLImageElement[] = []
   for (const img of Array.from(root.querySelectorAll<HTMLImageElement>('img'))) {
-    // Placeholder image from an earlier pass on the SAME dom (Vue keeps nodes
-    // when previewHtml is unchanged): re-observe, nothing else to do.
+    watchImageErrors(img)
+    // Placeholder image from an earlier pass on the SAME dom (the incremental
+    // preview keeps untouched blocks): re-observe, nothing else to do.
     if (img.dataset.lazy && img.dataset.lazySrc) {
+      const key = filePath.value + '|' + img.dataset.lazySrc
+      const cached = imageCache.get(key)
+      if (cached === '') {
+        showImageFailure(img, imageFailures.get(key) || 'image-load-failed')
+        continue
+      }
+      if (cached) {
+        applyImageResult(img, key, img.dataset.lazySrc)
+        continue
+      }
       if (img.getAttribute('src') === LAZY_PLACEHOLDER) pending.push(img)
       continue
     }
+    // Already hydrated local image (success or failed decode): leave it be;
+    // a failed one already has its in-place placeholder + retry.
+    if (img.dataset.origSrc) {
+      if (img.closest('.img-error')) {
+        const key = img.dataset.srcKey || ''
+        showImageFailure(img, imageFailures.get(key) || 'image-load-failed')
+      }
+      continue
+    }
     const src = img.getAttribute('src') || ''
-    // Leave remote / data / blob URLs alone.
-    if (!src || /^(https?:|data:|blob:)/i.test(src)) continue
+    // Remote / data / blob URLs load themselves. Only attach failure UI to
+    // remote http(s) images; data: images are internal placeholders/encoded.
+    if (!src || /^(https?:|data:|blob:)/i.test(src)) {
+      if (/^https?:/i.test(src) && img.complete && img.naturalWidth === 0) {
+        onImageElementError(img)
+      }
+      continue
+    }
     // The cache also holds '' for known-failed loads, so a missing image file
     // isn't re-read from disk on every keystroke's re-render.
-    const cached = imageCache.get(filePath.value + '|' + src)
+    const key = filePath.value + '|' + src
+    const cached = imageCache.get(key)
     if (cached !== undefined) {
-      if (cached) img.src = cached
+      if (cached) {
+        img.dataset.srcKey = key
+        img.dataset.origSrc = src
+        img.src = cached
+      } else {
+        showImageFailure(img, imageFailures.get(key) || 'image-load-failed')
+      }
       continue
     }
     pending.push(img)
@@ -1299,19 +1938,23 @@ async function hydrateImage(img: HTMLImageElement) {
         const r: ImageDataLike = await LoadImageForSrc(src, filePath.value, imageRoot.value || '')
         if (gen !== imageGeneration) return // stale: never write the cache
         // Android returns a token URL the WebView streams; desktop returns base64.
+        imageFailures.delete(key)
         if (r.url) {
           imageCache.set(key, r.url)
         } else if (r.b64) {
           imageCache.set(key, `data:${r.mime};base64,${r.b64}`)
         } else {
           imageCache.set(key, '')
+          imageFailures.set(key, 'image-load-failed')
         }
       } catch (e) {
         if (gen !== imageGeneration) return
+        const message = e instanceof Error ? e.message : String(e)
         imageCache.set(key, '')
+        imageFailures.set(key, message)
         // Stable image tokens map to informational status hints (todo 13f);
-        // recovery is driven by the tree-grant flow, not by a retry action.
-        const hint = imageStatusHint(e instanceof Error ? e.message : String(e))
+        // the in-place placeholder also offers retry (v0.3.1).
+        const hint = imageStatusHint(message)
         if (hint) status.value = hint
       }
     })()
@@ -1326,7 +1969,10 @@ async function hydrateImage(img: HTMLImageElement) {
   }
   if (gen !== imageGeneration) return
   const url = imageCache.get(key) || ''
-  if (!url) return // known-failed load; keep the placeholder
+  if (!url) {
+    showImageFailure(img, imageFailures.get(key) || 'image-load-failed')
+    return
+  }
   applyImageResult(img, key, src)
 }
 
@@ -1340,10 +1986,99 @@ function applyImageResult(img: HTMLImageElement, key: string, src: string) {
     `img[data-lazy="${img.dataset.lazy}"]`,
   )
   if (cur && cur.dataset.lazySrc === src) {
+    const wrapper = cur.closest('.img-error')
+    if (wrapper) wrapper.replaceWith(cur)
+    cur.hidden = false
     delete cur.dataset.lazy
     delete cur.dataset.lazySrc
+    cur.dataset.srcKey = key
+    cur.dataset.origSrc = src
     cur.src = url
   }
+}
+
+// ---- image failure placeholder + retry (v0.3.1) ----
+function watchImageErrors(img: HTMLImageElement) {
+  if (img.dataset.errWatched === '1') return
+  img.dataset.errWatched = '1'
+  img.addEventListener('error', () => onImageElementError(img))
+}
+
+function onImageElementError(img: HTMLImageElement) {
+  if (img.dataset.lazy) return // lazy placeholder itself; hydration handles failures
+  if (img.closest('.img-error')) return // already showing a failure placeholder
+  if (img.dataset.srcKey) {
+    const key = img.dataset.srcKey
+    imageCache.set(key, '')
+    imageFailures.set(key, 'image-unsupported-format')
+    showImageFailure(img, 'image-unsupported-format')
+    return
+  }
+  const src = img.getAttribute('src') || ''
+  if (/^https?:/i.test(src)) {
+    img.dataset.failSrc = src
+    showImageFailure(img, 'image-load-failed')
+  }
+}
+
+function showImageFailure(img: HTMLImageElement, message: string) {
+  const failure = classifyImageFailure(message)
+  let wrapper = img.closest('.img-error') as HTMLElement | null
+  if (!wrapper) {
+    wrapper = document.createElement('span')
+    wrapper.className = 'img-error'
+    wrapper.setAttribute('role', 'group')
+    const text = document.createElement('span')
+    text.className = 'img-error-text'
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'img-retry'
+    btn.textContent = '重试'
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault()
+      ev.stopPropagation()
+      retryImage(img)
+    })
+    img.replaceWith(wrapper)
+    wrapper.appendChild(img)
+    wrapper.appendChild(text)
+    wrapper.appendChild(btn)
+    img.hidden = true
+  }
+  wrapper.dataset.kind = failure.kind
+  const text = wrapper.querySelector('.img-error-text')
+  if (text) text.textContent = `图片加载失败：${failure.label}`
+}
+
+function retryImage(img: HTMLImageElement) {
+  const isLocal = Boolean(img.dataset.lazy || img.dataset.srcKey)
+  const wrapper = img.closest('.img-error')
+  if (!isLocal) {
+    // Remote image: reload the original URL in place.
+    const src = img.dataset.failSrc || ''
+    if (!src) return
+    if (wrapper) wrapper.replaceWith(img)
+    img.hidden = false
+    img.src = src
+    return
+  }
+  const src = img.dataset.lazySrc || img.dataset.origSrc || ''
+  const key = img.dataset.srcKey || (filePath.value + '|' + src)
+  if (!src) return
+  imageCache.delete(key)
+  imageFailures.delete(key)
+  imageInFlight.delete(key)
+  if (wrapper) wrapper.replaceWith(img)
+  img.hidden = false
+  if (!img.dataset.lazy) {
+    lazyImageSeq++
+    img.dataset.lazy = String(lazyImageSeq)
+    img.dataset.lazySrc = src
+    delete img.dataset.srcKey
+    delete img.dataset.origSrc
+  }
+  img.src = LAZY_PLACEHOLDER
+  void hydrateImage(img)
 }
 
 // Scroll the preview so the given 1-indexed source line's block is at top.
@@ -1398,29 +2133,111 @@ function onEditorScroll() {
   else updateActiveOutline(line)
 }
 
-// Remember the visible block, since a pixel offset points at different text
-// once paragraphs reflow on rotation. The preview's direct children are in order.
-let readingAnchor: { block: Element; fraction: number } | null = null
-function rememberReadingPosition(pv: HTMLElement) {
-  readingAnchor = null
-  if (!pv.scrollTop || !pv.children.length) return
+// Reading positions (v0.3.1): capture the block at the viewport top as a
+// source-line anchor + fraction, so rotation/reflow and later sessions land on
+// the same paragraph instead of a stale pixel offset.
+function captureReadingAnchor(pv: HTMLElement): ReadingAnchor | null {
+  if (!pv.children.length) return null
   const top = pv.getBoundingClientRect().top
-  let lo = 0, hi = pv.children.length
+  let lo = 0
+  let hi = pv.children.length
   while (lo + 1 < hi) {
     const mid = (lo + hi) >> 1
     if (pv.children[mid].getBoundingClientRect().top <= top + 1) lo = mid
     else hi = mid
   }
-  const block = pv.children[lo]
+  const block = pv.children[lo] as HTMLElement
   const rect = block.getBoundingClientRect()
-  readingAnchor = { block, fraction: (top - rect.top) / Math.max(rect.height, 1) }
+  const line = parseInt(block.dataset?.sourceLine || '0', 10)
+  const fraction = (top - rect.top) / Math.max(rect.height, 1)
+  return {
+    line: Number.isFinite(line) && line > 0 ? line : 0,
+    index: lo,
+    fraction: Number.isFinite(fraction) ? Math.min(4, Math.max(-4, fraction)) : 0,
+  }
+}
+
+function restoreReadingAnchor(pv: HTMLElement, anchor: ReadingAnchor) {
+  const children = Array.from(pv.children) as HTMLElement[]
+  if (!children.length) return
+  const lines = children.map((c) => parseInt(c.dataset.sourceLine || '0', 10) || 0)
+  const block = children[pickAnchorIndex(lines, anchor)]
+  if (!block) return
+  const pvRect = pv.getBoundingClientRect()
+  const rect = block.getBoundingClientRect()
+  pv.scrollTop += rect.top - pvRect.top + rect.height * anchor.fraction
+  const max = pv.scrollHeight - pv.clientHeight
+  progressPct.value = max > 0 ? Math.min(100, Math.max(0, (pv.scrollTop / max) * 100)) : 0
 }
 
 function restoreReadingPosition() {
   const pv = previewEl.value
-  if (!pv || viewMode.value !== 'preview' || !readingAnchor?.block.isConnected) return
-  const rect = readingAnchor.block.getBoundingClientRect()
-  pv.scrollTop += rect.top - pv.getBoundingClientRect().top + rect.height * readingAnchor.fraction
+  if (!pv || viewMode.value === 'edit' || !readingAnchor) return
+  restoreReadingAnchor(pv, readingAnchor)
+}
+
+function rememberReadingPosition(pv: HTMLElement, persist = true) {
+  const anchor = captureReadingAnchor(pv)
+  if (!anchor) return
+  readingAnchor = anchor
+  if (persist) schedulePersistReadingPosition()
+}
+
+function schedulePersistReadingPosition() {
+  if (readingSaveTimer) clearTimeout(readingSaveTimer)
+  readingSaveTimer = setTimeout(() => {
+    readingSaveTimer = null
+    persistReadingPositionNow()
+  }, 300)
+}
+
+function saveReadingPositions() {
+  try {
+    localStorage.setItem(READING_POSITIONS_STORAGE_KEY, serializeReadingPositions(readingPositions))
+  } catch {
+    /* ignore */
+  }
+}
+
+function persistReadingPositionNow() {
+  if (readingSaveTimer) {
+    clearTimeout(readingSaveTimer)
+    readingSaveTimer = null
+  }
+  if (!readingAnchor) return
+  readingPositions = putReadingPosition(readingPositions, positionKey(filePath.value), readingAnchor)
+  saveReadingPositions()
+}
+
+function flushCurrentReadingPosition() {
+  const pv = previewEl.value
+  if (pv && viewMode.value !== 'edit' && pv.children.length) {
+    const anchor = captureReadingAnchor(pv)
+    if (anchor) readingAnchor = anchor
+  }
+  persistReadingPositionNow()
+}
+
+function resetPreviewPipeline() {
+  workerEpoch += 1
+  workerPending = null
+  workerReadyResult = null
+  workerSyncFallback = false
+  previewDue = false
+  if (renderTimer) {
+    clearTimeout(renderTimer)
+    renderTimer = null
+  }
+}
+
+function prepareReadingPositionFor(newPath: string) {
+  flushCurrentReadingPosition()
+  resetPreviewPipeline()
+  pendingPreviewFullReplace = true
+  const saved = getReadingPosition(readingPositions, positionKey(newPath)) || null
+  readingAnchor = saved
+  pendingAnchorRestore = saved
+  pendingScrollReset = !saved
 }
 
 function onPreviewScroll() {
@@ -1428,7 +2245,7 @@ function onPreviewScroll() {
   // split-sync guards below would return early and the bar would freeze.
   const pvProgress = previewEl.value
   if (pvProgress) {
-    if (viewMode.value === 'preview') rememberReadingPosition(pvProgress)
+    if (viewMode.value !== 'edit') rememberReadingPosition(pvProgress)
     const max = pvProgress.scrollHeight - pvProgress.clientHeight
     progressPct.value = max > 0 ? Math.min(100, (pvProgress.scrollTop / max) * 100) : 0
   }
@@ -1526,7 +2343,27 @@ watch(source, () => {
   if (!dirty.value) markDirty()
   else scheduleDraftSave() // refresh snapshot + re-arm idle flush on every edit
   if (renderTimer) clearTimeout(renderTimer)
-  renderTimer = setTimeout(render, 200)
+  if (viewMode.value === 'edit') {
+    // Pure edit mode: the preview is hidden, so skip markdown/KaTeX/DOM work
+    // and only refresh the visible outline + stats. Flushed on mode switch.
+    previewStale = true
+    renderTimer = setTimeout(() => {
+      renderTimer = null
+      computeStats(source.value)
+      outline.value = extractOutline(source.value)
+    }, 200)
+  } else {
+    previewStale = true
+    previewDue = false
+    workerSyncFallback = false
+    if (renderTimer) clearTimeout(renderTimer)
+    renderTimer = setTimeout(() => {
+      renderTimer = null
+      previewDue = true
+      tryCommitWorkerResult()
+    }, 200)
+    queueWorkerParse(source.value)
+  }
 })
 
 function onKeydown(e: KeyboardEvent) {
@@ -1565,6 +2402,7 @@ function onKeydown(e: KeyboardEvent) {
 // Esc and the Android system back action dismiss one layer, topmost first.
 function dismissPanel(event: Event) {
   if (lightboxVisible.value) closeLightbox()
+  else if (readingSettingsVisible.value) readingSettingsVisible.value = false
   else if (draftRecoverVisible.value) rejectRecoverDraft()
   else if (saveAsUtf8ConfirmVisible.value) saveAsUtf8ConfirmVisible.value = false
   else if (switchConfirmVisible.value) cancelSwitch()
@@ -1577,6 +2415,14 @@ function dismissPanel(event: Event) {
   event.preventDefault()
 }
 
+let systemThemeListener: ((e: MediaQueryListEvent) => void) | null = null
+function flushReadingOnPageHide() {
+  flushCurrentReadingPosition()
+}
+function flushReadingOnVisibility() {
+  if (document.visibilityState === 'hidden') flushCurrentReadingPosition()
+}
+
 onMounted(async () => {
   // Plan todo 20(b): verify DOM storage / secure context up front. A degraded
   // environment (no localStorage, isSecureContext=false) must produce a VISIBLE
@@ -1585,6 +2431,14 @@ onMounted(async () => {
   if (envProblem) status.value = envProblem
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('mdview:back', dismissPanel)
+  window.addEventListener('pagehide', flushReadingOnPageHide)
+  document.addEventListener('visibilitychange', flushReadingOnVisibility)
+  if (systemDarkQuery) {
+    systemThemeListener = (e: MediaQueryListEvent) => {
+      systemPrefersDark.value = e.matches
+    }
+    systemDarkQuery.addEventListener('change', systemThemeListener)
+  }
   // D4: track the 640px breakpoint so a resize can never leave a phone in
   // split mode (see onWindowResize). matchMedia is the authoritative source;
   // the listener keeps the reactive flag in sync on rotation / window resize.
@@ -1666,6 +2520,18 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('mdview:back', dismissPanel)
   window.removeEventListener('resize', onWindowResize)
+  window.removeEventListener('pagehide', flushReadingOnPageHide)
+  document.removeEventListener('visibilitychange', flushReadingOnVisibility)
+  if (systemDarkQuery && systemThemeListener) {
+    systemDarkQuery.removeEventListener('change', systemThemeListener)
+  }
+  flushCurrentReadingPosition()
+  renderWorker?.terminate()
+  renderWorker = null
+  workerBusy = false
+  workerInFlight = null
+  workerPending = null
+  workerReadyResult = null
   phoneMediaQuery?.removeEventListener('change', onPhoneMediaChange)
   imageObserver?.disconnect()
   imageObserver = null
@@ -1678,7 +2544,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app" :class="{ dark: theme === 'dark' }">
+  <div class="app" :class="{ dark: theme === 'dark' }" :style="readingStyle">
     <div v-if="updateTipVisible" class="update-tip" @click="openUpdateUrl">
       <span>{{ updateTipText }}</span>
       <button class="update-tip-close" title="关闭" @click.stop="dismissUpdateTip">✕</button>
@@ -1711,7 +2577,7 @@ onBeforeUnmount(() => {
         <button v-if="!isPhone" :aria-pressed="outlineVisible" @click="outlineVisible = !outlineVisible">
           <ToolbarIcon name="outline"/>大纲
         </button>
-        <button class="wide" @click="theme = theme === 'dark' ? 'light' : 'dark'">
+        <button class="wide" @click="toggleTheme">
           <ToolbarIcon :name="theme === 'dark' ? 'light' : 'dark'"/>{{ themeLabel }}
         </button>
         <button class="overflow-btn" aria-label="更多" title="更多" :aria-expanded="menu === 'more'" @click="showMenu('more', $event)">
@@ -1732,9 +2598,13 @@ onBeforeUnmount(() => {
         <template v-else>
           <button v-if="!readonly" class="compact" :disabled="saving" @click="saveAs"><ToolbarIcon name="saveAs"/>另存为</button>
           <button v-if="isPhone" @click="outlineVisible = true"><ToolbarIcon name="outline"/>大纲</button>
-          <button class="compact" @click="theme = theme === 'dark' ? 'light' : 'dark'">
+          <button class="compact" @click="toggleTheme">
             <ToolbarIcon :name="theme === 'dark' ? 'light' : 'dark'"/>{{ themeLabel }}
           </button>
+          <button :aria-pressed="themeMode === 'system'" @click="followSystemTheme">
+            <ToolbarIcon name="light"/>跟随系统主题
+          </button>
+          <button @click="openReadingSettings"><ToolbarIcon name="preview"/>阅读设置</button>
           <button :disabled="checkingUpdate" @click="manualCheckUpdate">
             <ToolbarIcon name="update"/>{{ checkingUpdate ? '检查中…' : '检查更新' }}
           </button>
@@ -1760,7 +2630,6 @@ onBeforeUnmount(() => {
       <div
         class="preview"
         ref="previewEl"
-        v-html="previewHtml"
         @click="onPreviewClick"
         @scroll="onPreviewScroll"
       ></div>
@@ -1861,8 +2730,68 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    <div v-if="lightboxVisible" class="img-lightbox" @click="closeLightbox">
-      <img class="img-lightbox-img" :src="lightboxSrc" alt="" @click.stop />
+    <div v-if="readingSettingsVisible" class="modal-mask" @click.self="readingSettingsVisible = false">
+      <div class="modal reading-settings" role="dialog" aria-modal="true" aria-label="阅读设置">
+        <div class="modal-title">阅读设置</div>
+        <label class="setting-row">
+          <span>字体</span>
+          <select v-model="readingSettings.font" aria-label="正文字体">
+            <option v-for="f in READING_FONTS" :key="f.id" :value="f.id">{{ f.label }}</option>
+          </select>
+        </label>
+        <label class="setting-row">
+          <span>字号</span>
+          <input v-model.number="readingSettings.fontSize" type="range" aria-label="字号"
+            :min="READING_LIMITS.fontSize.min" :max="READING_LIMITS.fontSize.max"
+            :step="READING_LIMITS.fontSize.step" />
+          <span class="setting-value">{{ readingSettings.fontSize }}px</span>
+        </label>
+        <label class="setting-row">
+          <span>行距</span>
+          <input v-model.number="readingSettings.lineHeight" type="range" aria-label="行距"
+            :min="READING_LIMITS.lineHeight.min" :max="READING_LIMITS.lineHeight.max"
+            :step="READING_LIMITS.lineHeight.step" />
+          <span class="setting-value">{{ readingSettings.lineHeight.toFixed(2) }}</span>
+        </label>
+        <label class="setting-row">
+          <span>正文宽度</span>
+          <input v-model.number="readingSettings.width" type="range" aria-label="正文宽度"
+            :min="READING_LIMITS.width.min" :max="READING_LIMITS.width.max"
+            :step="READING_LIMITS.width.step" />
+          <span class="setting-value">{{ readingSettings.width }}px</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" @click="resetReadingSettings">恢复默认</button>
+          <button type="button" @click="readingSettingsVisible = false">完成</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="lightboxVisible" class="img-lightbox" @click="closeLightbox" @wheel.prevent="onLightboxWheel">
+      <img
+        ref="lightboxImgEl"
+        class="img-lightbox-img"
+        :class="{ zoomed: lightboxState.zoom > 1 }"
+        :src="lightboxSrc"
+        :style="lightboxImageStyle()"
+        alt=""
+        draggable="false"
+        @load="onLightboxImgLoad"
+        @click.stop
+        @dblclick.prevent="onLightboxDblClick"
+        @dragstart.prevent
+        @pointerdown="onLightboxPointerDown"
+        @pointermove="onLightboxPointerMove"
+        @pointerup="onLightboxPointerUp"
+        @pointercancel="onLightboxPointerUp"
+      />
+      <div class="img-lightbox-bar" role="toolbar" aria-label="图片查看" @click.stop>
+        <button type="button" aria-label="缩小" title="缩小" @click="zoomLightboxBy(1 / 1.25)">−</button>
+        <span class="img-lightbox-pct" aria-live="polite">{{ lightboxPct }}%</span>
+        <button type="button" aria-label="放大" title="放大" @click="zoomLightboxBy(1.25)">＋</button>
+        <button type="button" @click="viewLightboxOriginal">原图</button>
+        <button type="button" @click="resetLightbox">适应</button>
+        <button type="button" aria-label="关闭图片" title="关闭 (Esc)" @click="closeLightbox">关闭</button>
+      </div>
     </div>
   </div>
 </template>
@@ -1920,7 +2849,7 @@ body { font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
 button, input { font: inherit; color: inherit; }
 button { border: 0; background: none; cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
-button:focus-visible, input:focus-visible, .outline-item:focus-visible {
+button:focus-visible, input:focus-visible, select:focus-visible, .outline-item:focus-visible {
   outline: 2px solid var(--accent-border);
   outline-offset: -2px;
 }
@@ -2019,8 +2948,15 @@ button svg, .status svg { flex: none; }
 .editor { overflow: hidden; }
 .mode-split .editor { border-right: 1px solid var(--border); }
 .mode-edit .preview, .mode-preview .editor { display: none; }
-.preview { overflow: auto; padding: 23px 28px 36px; font-size: 16px; line-height: 1.75; overflow-wrap: anywhere; }
-.mode-preview .preview { padding-inline: max(28px, (100% - 760px) / 2); }
+.preview {
+  overflow: auto;
+  padding: 23px 28px 36px;
+  font-family: var(--reading-font, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif);
+  font-size: var(--reading-font-size, 16px);
+  line-height: var(--reading-line-height, 1.75);
+  overflow-wrap: anywhere;
+}
+.mode-preview .preview { padding-inline: max(28px, (100% - var(--reading-width, 760px)) / 2); }
 .outline { width: 220px; border-left: 1px solid var(--border); overflow: auto; padding: 20px 12px; font-size: 14px; background: var(--paper); }
 .outline-title, .outline-empty { font-size: 12px; padding: 4px 10px 12px; color: var(--muted); }
 .outline-item { display: flex; align-items: center; min-height: 36px; cursor: pointer; color: var(--muted); border-left: 2px solid var(--border); }
@@ -2091,13 +3027,15 @@ button svg, .status svg { flex: none; }
   .modal-actions button { flex: 1 1 auto; }
 }
 .preview h1, .preview h2, .preview h3 { line-height: 1.45; margin: 22px 0 8px; }
-.preview h1 { font-size: 28px; letter-spacing: .02em; margin-bottom: 12px; }
-.preview h2 { font-size: 20px; }
-.preview h3 { font-size: 18px; }
+.preview h1 { font-size: 1.75em; letter-spacing: .02em; margin-bottom: 12px; }
+.preview h2 { font-size: 1.25em; }
+.preview h3 { font-size: 1.125em; }
 .preview p { margin: 0 0 12px; }
 .preview > :first-child { margin-top: 0; }
 .preview a { color: var(--accent-border); text-underline-offset: 3px; }
-.preview .katex-display { overflow-x: auto; padding-block: 3px; }
+.preview .katex-display { overflow-x: auto; padding-block: 3px; max-width: 100%; }
+.preview .katex, .preview .katex-display, .preview .table-scroll, .preview pre, .preview .md-mermaid, .preview img { max-width: 100%; }
+.preview img[hidden] { display: none; }
 .preview blockquote { border-left: 3px solid var(--rule); margin: 16px 0; padding: 10px 14px; color: var(--ok); background: var(--tint); font-size: 15px; }
 .preview blockquote > :last-child { margin-bottom: 0; }
 .table-scroll { overflow-x: auto; margin: 12px 0; }
@@ -2105,8 +3043,8 @@ button svg, .status svg { flex: none; }
 .preview th, .preview td { border-bottom: 1px solid var(--border); padding: 6px 12px; overflow-wrap: normal; }
 .preview th { background: var(--panel); }
 @media (max-width: 640px) {
-  .preview h1 { font-size: 25px; }
-  .preview h2 { font-size: 19px; }
+  .preview h1 { font-size: 1.55em; }
+  .preview h2 { font-size: 1.2em; }
   .preview th, .preview td { font-size: 13px; padding: 6px 8px; }
 }
 .preview img { max-width: 100%; height: auto; }
@@ -2165,7 +3103,26 @@ button svg, .status svg { flex: none; }
 .modal-actions button { padding: 7px 14px; font-size: 13px; cursor: pointer; background: var(--input-bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; }
 .modal-actions button:first-child { background: var(--accent); color: var(--accent-border); font-weight: 600; }
 .modal-body { overflow-wrap: anywhere; }
-/* Image lightbox (todo 6): above findbar (60) and modals (100). */
-.img-lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.75); display: flex; align-items: center; justify-content: center; z-index: 1000; cursor: zoom-out; }
-.img-lightbox-img { max-width: 92vw; max-height: 92vh; border-radius: 4px; box-shadow: 0 8px 40px rgba(0,0,0,.5); cursor: default; }
+/* Image lightbox (todo 6 + v0.3.1): above findbar (60) and modals (100). */
+.img-lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.86); display: flex; align-items: center; justify-content: center; z-index: 1000; overflow: hidden; touch-action: none; user-select: none; }
+.img-lightbox-img { max-width: 92vw; max-height: 92vh; border-radius: 4px; box-shadow: 0 8px 40px rgba(0,0,0,.5); cursor: grab; transform-origin: center center; will-change: transform; touch-action: none; }
+.img-lightbox-img:active { cursor: grabbing; }
+.img-lightbox-bar { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; padding: 4px 6px; border-radius: 10px; background: rgba(20,28,45,.9); color: #fff; box-shadow: 0 4px 18px rgba(0,0,0,.35); z-index: 1001; }
+.img-lightbox-bar button { color: #fff; min-height: 36px; min-width: 40px; padding: 0 10px; border-radius: 6px; }
+@media (hover: hover) { .img-lightbox-bar button:hover { background: rgba(255,255,255,.14); } }
+.img-lightbox-pct { min-width: 48px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
+@media (pointer: coarse), (max-width: 640px) { .img-lightbox-bar button { min-height: 48px; min-width: 48px; } }
+/* Image failure placeholder + in-place retry (v0.3.1). */
+.img-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; max-width: 100%; margin: 10px 0; padding: 12px 14px; border: 1px dashed var(--border); border-radius: 6px; background: var(--panel); color: var(--muted); font-size: 13px; }
+.img-error-text { overflow-wrap: anywhere; }
+.img-error .img-retry { padding: 4px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--accent-border); }
+@media (pointer: coarse), (max-width: 640px) { .img-error .img-retry { min-height: 48px; min-width: 48px; } }
+/* Reading settings dialog (v0.3.1). */
+.reading-settings { width: 420px; max-width: calc(100vw - 24px); }
+.setting-row { display: flex; align-items: center; gap: 12px; min-height: 40px; font-size: 13px; }
+.setting-row > span:first-child { width: 64px; flex: none; color: var(--muted); }
+.setting-row select { flex: 1; min-width: 0; min-height: 34px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); color: var(--fg); font: inherit; }
+.setting-row input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent-border); }
+.setting-value { width: 48px; flex: none; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.reading-settings .modal-actions { margin-top: 14px; }
 </style>

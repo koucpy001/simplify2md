@@ -25,8 +25,13 @@ class RelativeImageResolverTest {
         var exists: Boolean = true,
         var size: Long? = 100,
         var mime: String? = "image/png",
+        var existsThrowsSecurity: Boolean = false,
     ) : ImageDocumentReader {
-        override fun exists(uri: String): Boolean = exists
+        override fun exists(uri: String): Boolean {
+            if (existsThrowsSecurity) throw SecurityException("permission revoked")
+            return exists
+        }
+
         override fun size(uri: String): Long? = size
         override fun mimeType(uri: String): String? = mime
     }
@@ -112,11 +117,29 @@ class RelativeImageResolverTest {
     }
 
     @Test
-    fun missingFileIsNotInTreePlaceholder() = runBlocking {
+    fun missingFileIsMissingPlaceholder() = runBlocking {
         val s = store()
         s.registerTree("content://$external/tree/primary%3ANotes", "doc")
-        assertToken(ImageTokens.NOT_IN_TREE) {
+        assertToken(ImageTokens.MISSING) {
             resolver(s, reader = FakeReader(exists = false)).resolve("images/foo.png", mdUri, "")
+        }
+    }
+
+    @Test
+    fun securityExceptionOnChildIsPermissionPlaceholder() = runBlocking {
+        val s = store()
+        s.registerTree("content://$external/tree/primary%3ANotes", "doc")
+        assertToken(ImageTokens.PERMISSION) {
+            resolver(s, reader = FakeReader(existsThrowsSecurity = true)).resolve("images/foo.png", mdUri, "")
+        }
+    }
+
+    @Test
+    fun nonImageExtensionIsUnsupportedFormatPlaceholder() = runBlocking {
+        val s = store()
+        s.registerTree("content://$external/tree/primary%3ANotes", "doc")
+        assertToken(ImageTokens.UNSUPPORTED_FORMAT) {
+            resolver(s, reader = FakeReader(mime = null)).resolve("images/foo.txt", mdUri, "")
         }
     }
 

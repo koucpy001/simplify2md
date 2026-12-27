@@ -18,6 +18,10 @@ import DOMPurify from 'dompurify';
 // module-level variable is safe for sequential calls, but this is NOT
 // concurrent-safe across interleaved renders.
 let lastFrontMatterRaw: string | null = null;
+// Per-render flag: any raw HTML token (html_block / html_inline) means the
+// rendered output can contain untrusted markup and must go through DOMPurify.
+// Documents without raw HTML skip the full-document sanitize (v0.3.1 perf).
+let lastHasRawHtml = false;
 
 // CJS/ESM interop guard: some bundler configurations hand the default import
 // as `{ default: fn }`. The explicit cast avoids a blanket type assertion.
@@ -167,6 +171,8 @@ md.core.ruler.after('inline', 'task_lists', (state) => {
     checkboxToken.content = `<input class="task-list-item-checkbox" type="checkbox"${
       checked ? ' checked=""' : ''
     } disabled=""> `;
+    // Internal generated markup is safe and must not force full-document sanitize.
+    checkboxToken.meta = { internalSafe: true };
     inlineTok.children.unshift(checkboxToken);
 
     // Tag the <li>.
@@ -333,6 +339,8 @@ const HTML_BLOCK_RE = new RegExp(
  *  examples.
  */
 function unwrapInlineHtmlBlocks(source: string): string {
+  // Fast path: no '<' means no HTML block tag candidate at all.
+  if (!source.includes('<')) return source;
   // Split on fenced code blocks (``` or ~~~) and only transform the non-code
   // segments. Lightweight split — markdown-it's own fence parser is the
   // authority but this approximation is sufficient for the common case.
@@ -457,6 +465,8 @@ function normalizeDelimiterCell(raw: string | undefined): string {
  *  ones, and keeping each surviving cell's alignment. Fenced code is skipped so
  *  `| a | b |` samples inside ``` blocks are left untouched. */
 function normalizeTableDelimiters(source: string): string {
+  // Fast path: a table delimiter requires at least one pipe character.
+  if (!source.includes('|')) return source;
   const lines = source.split('\n');
   const out: string[] = [];
   let inFence = false;
@@ -530,6 +540,8 @@ function normalizeTableDelimiters(source: string): string {
  * code blocks (no enclosing list) are left untouched.
  */
 function normalizeListIndent(source: string): string {
+  // Fast path: no list marker means nothing to re-indent.
+  if (!/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/m.test(source)) return source;
   const expand = (ws: string): number => {
     let n = 0;
     for (const c of ws) n += c === '\t' ? 4 - (n % 4) : 1;
@@ -635,6 +647,8 @@ md.disable('smartquotes');
  * unchanged.
  */
 function normalizeMathEscapes(source: string): string {
+  // Every repair rule below starts from a backslash; no backslash -> no-op.
+  if (!source.includes('\\')) return source;
   const applyRules = (seg: string): string =>
     seg
       .replace(/\\\\(?=[A-Za-z])/g, '\\')
@@ -772,16 +786,91 @@ function sanitizeHtml(html: string): string {
     .replace(/<\/?(?:script|iframe|object|embed|form)\b[^>]*>/gi, '');
 }
 
-export function renderMarkdown(source: string): string {
+// Record whether this render emitted raw (untrusted) HTML tokens. Runs at the
+// end of the core chain, after inline children and the task-list rule exist.
+md.core.ruler.push('track_raw_html', (state) => {
+  lastHasRawHtml = state.tokens.some(
+    (tok) =>
+      tok.type === 'html_block' ||
+      (tok.type === 'inline' &&
+        !!tok.children?.some((child) => child.type === 'html_inline' && !child.meta?.internalSafe)),
+  );
+  return false;
+});
+
+export type RenderedMarkdown = { blocks: string[] } | { html: string };
+export type WorkerMarkdown = { blocks: string[] } | { rawHtml: true };
+
+type MarkdownToken = ReturnType<typeof md.parse>[number];
+
+function parseSource(source: string) {
   lastFrontMatterRaw = null;
+  lastHasRawHtml = false;
   const normalized = preprocessMarkdown(source);
-  const body = sanitizeHtml(md.render(normalized));
+  const env: Record<string, unknown> = {};
+  const tokens = md.parse(normalized, env);
+  let fmBlock: string | null = null;
   if (lastFrontMatterRaw !== null) {
-    const fmHtml = renderFrontMatterHtml(lastFrontMatterRaw);
+    fmBlock = renderFrontMatterHtml(lastFrontMatterRaw);
     lastFrontMatterRaw = null;
-    return sanitizeHtml(fmHtml) + body;
   }
-  return body;
+  return { tokens, env, fmBlock, hasRawHtml: lastHasRawHtml };
+}
+
+function buildBlocks(
+  tokens: MarkdownToken[],
+  env: Record<string, unknown>,
+  fmBlock: string | null,
+): string[] {
+  const groups: MarkdownToken[][] = [];
+  let current: MarkdownToken[] = [];
+  let depth = 0;
+  for (const tok of tokens) {
+    current.push(tok);
+    depth += tok.nesting;
+    if (depth <= 0) {
+      groups.push(current);
+      current = [];
+      depth = 0;
+    }
+  }
+  if (current.length) groups.push(current);
+  const blocks: string[] = [];
+  if (fmBlock) blocks.push(fmBlock);
+  for (const group of groups) {
+    const html = md.renderer.render(group, md.options, env);
+    if (html.trim() !== '') blocks.push(html);
+  }
+  return blocks;
+}
+
+/**
+ * Render markdown into top-level block HTML strings for incremental preview
+ * updates. Documents containing raw HTML keep the legacy full-document
+ * sanitized HTML path (safe fallback, full replace).
+ */
+export function renderMarkdownDocument(source: string): RenderedMarkdown {
+  const { tokens, env, fmBlock, hasRawHtml } = parseSource(source);
+  if (hasRawHtml) {
+    const safe = sanitizeHtml(md.renderer.render(tokens, md.options, env));
+    return { html: (fmBlock ? sanitizeHtml(fmBlock) : '') + safe };
+  }
+  return { blocks: buildBlocks(tokens, env, fmBlock) };
+}
+
+/**
+ * Worker-side render: never touches DOMPurify. Raw-HTML documents report
+ * `rawHtml` so the main thread runs the sanitized full-document path.
+ */
+export function renderMarkdownForWorker(source: string): WorkerMarkdown {
+  const { tokens, env, fmBlock, hasRawHtml } = parseSource(source);
+  if (hasRawHtml) return { rawHtml: true };
+  return { blocks: buildBlocks(tokens, env, fmBlock) };
+}
+
+export function renderMarkdown(source: string): string {
+  const rendered = renderMarkdownDocument(source);
+  return 'html' in rendered ? rendered.html : rendered.blocks.join('');
 }
 
 /**

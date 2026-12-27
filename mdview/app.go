@@ -371,6 +371,19 @@ type ImageData struct {
 // costs ×1.33 memory, and nothing in a Markdown doc needs a bigger payload.
 const maxImageBytes = 32 << 20
 
+// imageError prefixes stable tokens (v0.3.1) so the frontend can distinguish
+// missing files, permission failures and unsupported formats in its in-place
+// retry placeholder.
+func imageLoadError(err error, abs string) error {
+	if os.IsNotExist(err) {
+		return fmt.Errorf("image-missing: %s", abs)
+	}
+	if os.IsPermission(err) {
+		return fmt.Errorf("image-permission: %s", abs)
+	}
+	return fmt.Errorf("image-load-failed: %w", err)
+}
+
 // LoadImageForSrc resolves a (possibly relative) image src against the open
 // Markdown file's directory and optional imageRoot, reads the bytes, and
 // returns base64 + mime so the WebView can use a data URL. This mirrors
@@ -383,21 +396,22 @@ func (a *App) LoadImageForSrc(src, mdPath, imageRoot string) (ImageData, error) 
 	// Reject unsupported image extensions up front (before touching disk):
 	// mimeByExt returns application/octet-stream for anything it doesn't
 	// recognize, which would otherwise be bridged to the WebView as a data URL.
-	if mimeByExt(filepath.Ext(abs)) == "application/octet-stream" {
-		return ImageData{}, errors.New("unsupported image type")
+	ext := filepath.Ext(abs)
+	if mimeByExt(ext) == "application/octet-stream" {
+		return ImageData{}, fmt.Errorf("image-unsupported-format: %s", ext)
 	}
 	st, err := os.Stat(abs)
 	if err != nil {
-		return ImageData{}, err
+		return ImageData{}, imageLoadError(err, abs)
 	}
 	if st.Size() > maxImageBytes {
-		return ImageData{}, fmt.Errorf("image larger than %d MB: %s", maxImageBytes>>20, abs)
+		return ImageData{}, fmt.Errorf("image-too-large: image larger than %d MB: %s", maxImageBytes>>20, abs)
 	}
 	b, err := os.ReadFile(abs)
 	if err != nil {
-		return ImageData{}, err
+		return ImageData{}, imageLoadError(err, abs)
 	}
-	return ImageData{B64: base64.StdEncoding.EncodeToString(b), Mime: mimeByExt(filepath.Ext(abs))}, nil
+	return ImageData{B64: base64.StdEncoding.EncodeToString(b), Mime: mimeByExt(ext)}, nil
 }
 
 // resolveImagePath turns a markdown image src into an absolute filesystem

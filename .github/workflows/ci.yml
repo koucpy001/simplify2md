@@ -40,9 +40,14 @@ jobs:
           go vet ./...
           go test ./...
 
-      - name: Render pipeline test
+      - name: TypeScript regression tests
         working-directory: mdview/frontend
-        run: npx tsx test-pipeline.ts
+        shell: pwsh
+        run: |
+          foreach ($test in Get-ChildItem -File -Filter 'test-*.ts') {
+            & .\node_modules\.bin\tsx.cmd $test.Name
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
 
       - name: Editor, mobile layout and packaged paper regressions (Edge)
         working-directory: mdview/frontend
