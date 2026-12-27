@@ -37,8 +37,8 @@
           Single thin WebView host. launchMode=singleTask so opening a file from
           a file manager reuses the running instance (todo 18 owns onNewIntent
           routing). configChanges keeps unsaved edits alive across rotation,
-          font-scale, locale and density changes. windowSoftInputMode is
-          adjustNothing; IME insets are consumed in code in todo 17.
+          font-scale, locale and density changes. MainActivity consumes IME
+          insets on API 30+ and switches to adjustResize on older devices.
         -->
         <activity
             android:name=".MainActivity"

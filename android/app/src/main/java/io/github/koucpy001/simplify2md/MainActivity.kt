@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.webkit.WebResourceRequest
@@ -225,12 +226,14 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Edge-to-edge, todo 17 mechanism (a): the window does NOT fit system
-        // windows; the insets are consumed manually below. This is the ONLY
-        // mechanism — the manifest pins windowSoftInputMode=adjustNothing and
-        // the viewport meta carries no interactive-widget, so there is no
-        // viewport resize that could cancel or double-deduct these insets.
-        WindowCompat.setDecorFitsSystemWindows(window, false)
+        // Use exactly one IME adjustment per OS version. Older devices lack
+        // reliable IME insets under adjustNothing, so let the window resize.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+        } else {
+            @Suppress("DEPRECATION")
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
 
         // Cold-start intent routing (todo 18c): FILE intents (ACTION_VIEW /
         // ACTION_EDIT / ACTION_SEND + EXTRA_STREAM) travel ONLY through
@@ -484,15 +487,14 @@ class MainActivity : Activity() {
             ),
         )
 
-        installImeInsets(root)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) installImeInsets(root)
         checkWebViewVersion()
 
         webView.loadUrl(START_URL)
     }
 
     /**
-     * Edge-to-edge inset consumption, todo 17 mechanism (b) — the ONLY inset
-     * mechanism in the app (no viewport resize, no fixed bar-height constants).
+     * Edge-to-edge inset consumption on API 30+ (no viewport resize).
      *
      * The listener consumes BOTH `systemBars()` top+bottom and `ime()` bottom:
      * the top becomes the WebView container's paddingTop (the toolbar is the
@@ -501,21 +503,13 @@ class MainActivity : Activity() {
      * ime.bottom)` as the container's paddingBottom. The keyboard height is
      * reported to the frontend via `mdview:ime` so the editor can keep the
      * caret line visible as a scrollIntoView fallback.
-     *
-     * `ime()` insets only exist on API 30+; below that the keyboard overlays
-     * under `adjustNothing` and the reported height is 0 (documented limit).
      */
     private fun installImeInsets(root: FrameLayout) {
         var lastImeBottom = -1
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            val imeBottom =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-                } else {
-                    0
-                }
-            root.setPadding(0, bars.top, 0, maxOf(bars.bottom, imeBottom))
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            root.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, imeBottom))
             if (imeBottom != lastImeBottom) {
                 lastImeBottom = imeBottom
                 appEvents.ime(imeBottom)
@@ -636,11 +630,21 @@ class MainActivity : Activity() {
         if (::appEvents.isInitialized) appEvents.openText(text)
     }
 
-    /**
-     * Back key (todo 18a): dirty -> `mdview:confirm-exit` so the EXISTING
-     * frontend guard runs; clean -> finish. Never exits by bypassing the guard.
-     */
+    // A canceled event means the page dismissed a panel. Otherwise use the
+    // native dirty guard, including during startup before the page is ready.
     private fun handleBackKey() {
+        if (!::webView.isInitialized) {
+            requestExit()
+            return
+        }
+        webView.evaluateJavascript(
+            "window.dispatchEvent(new Event('mdview:back', {cancelable:true}))",
+        ) { unhandled ->
+            if (unhandled != "false" && !isFinishing && !isDestroyed) requestExit()
+        }
+    }
+
+    private fun requestExit() {
         val dirty = if (::bindings.isInitialized) bindings.dirty.isDirty else false
         when (BackKeyGuard.decide(dirty)) {
             BackKeyGuard.Action.EMIT_CONFIRM_EXIT ->

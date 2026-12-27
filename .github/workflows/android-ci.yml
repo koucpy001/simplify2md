@@ -130,6 +130,10 @@ jobs:
             exit 1
           fi
           echo "OK: assets/frontend/index.html is packaged"
+          if ! grep -Eq '^assets/frontend/assets/KaTeX_Size3-Regular-[^/]+\.woff2$' /tmp/apk-entries.txt; then
+            echo "::error::APK is missing the standalone KaTeX Size3 font"
+            exit 1
+          fi
           if ! unzip -p "$APK" 'assets/frontend/assets/*.js' > /tmp/frontend-bundle.js; then
             echo "::error::APK has no assets/frontend/assets/*.js entries"
             exit 1

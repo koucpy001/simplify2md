@@ -43,3 +43,7 @@ jobs:
       - name: Render pipeline test
         working-directory: mdview/frontend
         run: npx tsx test-pipeline.ts
+
+      - name: Editor, mobile layout and packaged paper regressions (Edge)
+        working-directory: mdview/frontend
+        run: node --test test-editor-ui.mjs test-built-paper.mjs

@@ -71,6 +71,18 @@ func TestResolveImagePathAbsolute(t *testing.T) {
 	}
 }
 
+func TestResolveImagePathEscapedSegments(t *testing.T) {
+	for src, want := range map[string]string{
+		"images/%E5%9B%BE%201/a+b.png": "images/图 1/a+b.png",
+		"D:/%E5%9B%BE/test%20a.png":    "D:/图/test a.png",
+		"images/%2E%2E/a%2Fb%5Cc.png":  "images/%2E%2E/a%2Fb%5Cc.png",
+	} {
+		if got := resolveImagePath(src, "", ""); got != filepath.FromSlash(want) {
+			t.Errorf("resolve %q: got %q, want %q", src, got, filepath.FromSlash(want))
+		}
+	}
+}
+
 // The sample fixture's referenced image must load non-empty bytes with the
 // correct mime.
 func TestLoadRealSampleImage(t *testing.T) {
@@ -84,6 +96,29 @@ func TestLoadRealSampleImage(t *testing.T) {
 	}
 	if img.Mime != "image/jpeg" {
 		t.Fatalf("want image/jpeg, got %s", img.Mime)
+	}
+}
+
+func TestLoadImageEscapedPaths(t *testing.T) {
+	cases := []struct{ src, name string }{
+		{"%E7%A4%BA%E4%BE%8B.png", "示例.png"},
+		{"test%20a.png", "test a.png"},
+		{"%E5%9B%BE%201+2%23%25.png", "图 1+2#%.png"},
+		{"literal%2520.png", "literal%20.png"},
+		{"100%.png", "100%.png"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.src, func(t *testing.T) {
+			md := makeSampleFile(t)
+			root := filepath.Join(filepath.Dir(md), "images")
+			if err := os.Rename(filepath.Join(root, "figure-1.jpg"), filepath.Join(root, tc.name)); err != nil {
+				t.Fatal(err)
+			}
+			img, err := NewApp().LoadImageForSrc(tc.src, md, "./images")
+			if err != nil || img.Mime != "image/png" || img.B64 == "" {
+				t.Fatalf("load %q: %+v, %v", tc.name, img, err)
+			}
+		})
 	}
 }
 

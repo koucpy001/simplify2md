@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="1024" height="1024">
+  <title>simplify2md</title>
+  <defs>
+    <linearGradient id="ink" x2="60%" y2="100%">
+      <stop stop-color="#334D9C"/>
+      <stop offset="1" stop-color="#14204B"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="102" height="102" rx="25" fill="url(#ink)"/>
+  <path fill="#B2C9FF" d="M19 31L34 30V70L19 78Z"/>
+  <path fill="#30BBAF" d="M74 30L89 31V78L74 70Z"/>
+  <path fill="#FBFDFF" d="M19 31L34 24L54 42L74 24L89 31L54 63Z"/>
+  <path fill="#84F3DB" d="M54 42L74 24L89 31L54 63Z"/>
+  <path fill="#FBFDFF" d="M43 61L54 71L65 61V73L54 83L43 73Z"/>
+</svg>

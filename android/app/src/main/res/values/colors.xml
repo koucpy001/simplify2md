@@ -2,6 +2,5 @@
 <resources>
     <!-- Window background matches the light frontend theme to avoid a flash. -->
     <color name="window_background">#FFFFFF</color>
-    <!-- Adaptive launcher icon background (brand blue). -->
-    <color name="ic_launcher_background">#2F6FEB</color>
+    <color name="ic_launcher_background">#243974</color>
 </resources>

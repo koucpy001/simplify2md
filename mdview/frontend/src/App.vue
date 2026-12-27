@@ -29,8 +29,9 @@ import {
   type OpenResultLike,
   type RecentEntryLike,
 } from '@bridge'
+import ToolbarIcon from './ToolbarIcon.vue'
 import { EditorView } from '@codemirror/view'
-import { createMarkdownEditor, setEditorHighlight, replaceEditorDoc } from './lib/cm-editor'
+import { createMarkdownState, setEditorHighlight } from './lib/cm-editor'
 import { LruCache } from './lib/lru'
 import { remedyForToken, saveAsUtf8 } from './lib/encoding-token'
 import { imageStatusHint } from './lib/image-token'
@@ -203,8 +204,7 @@ async function confirmRecoverDraft() {
     currentName.value = ''
     readonly.value = false
   }
-  if (editorView) replaceEditorDoc(editorView, info.content)
-  if (source.value !== info.content) source.value = info.content
+  loadEditorDocument(info.content)
   // The recovered edits stay dirty so a follow-up autosave re-persists them
   // under the bound key (or 'untitled').
   markDirty()
@@ -283,7 +283,12 @@ function onPhoneMediaChange(e: MediaQueryListEvent) {
 const viewMode = ref<ViewMode>(
   initialViewMode({ isPhoneLayout: isPhone.value, stored: localStorage.getItem('mdview.viewMode') }),
 )
-const outlineVisible = ref(localStorage.getItem('mdview.outline') === '1')
+// A docked outline can persist, but a phone drawer must open only on request.
+let layoutWidth = window.innerWidth
+const outlineVisible = ref(layoutWidth > 790 && localStorage.getItem('mdview.outline') === '1')
+watch(isPhone, (phone) => {
+  if (phone) outlineVisible.value = false
+})
 // D5: theme follows the system when the user has never chosen; a stored
 // choice always wins; matchMedia-unavailable falls back to 'light'.
 const theme = ref<Theme>(
@@ -310,31 +315,66 @@ watch(viewMode, (v) => {
   try { localStorage.setItem('mdview.viewMode', v) } catch { /* ignore */ }
   // Coming back from display:none the editor must re-measure its layout.
   if (v !== 'preview' && editorView) nextTick(() => editorView?.requestMeasure())
+  if (v === 'preview') nextTick(() => {
+    if (previewEl.value) rememberReadingPosition(previewEl.value)
+  })
 })
-watch(outlineVisible, (v) => { try { localStorage.setItem('mdview.outline', v ? '1' : '0') } catch { /* ignore */ } })
+watch(outlineVisible, (v) => {
+  if (window.innerWidth <= 790) return
+  try { localStorage.setItem('mdview.outline', v ? '1' : '0') } catch { /* ignore */ }
+})
 // D4: a resize across the 640px breakpoint re-checks the split guard (a
 // tablet-width session that stored 'split' must not break after shrinking).
 // The ref is re-synced here too, so the layout flag is correct regardless of
 // whether the matchMedia change event or the resize event fires first.
 function onWindowResize() {
   if (phoneMediaQuery) isPhone.value = phoneMediaQuery.matches
+  // Collapse only on entry, so a manually reopened outline survives height changes.
+  if (layoutWidth > 790 && window.innerWidth <= 790) outlineVisible.value = false
   if (isPhone.value && viewMode.value === 'split') viewMode.value = 'preview'
+  if (layoutWidth !== window.innerWidth) {
+    layoutWidth = window.innerWidth
+    nextTick(restoreReadingPosition)
+  }
 }
 watch(theme, (v) => {
   try { localStorage.setItem('mdview.theme', v) } catch { /* ignore */ }
   if (editorView) setEditorHighlight(editorView, v === 'dark')
 })
 
-// ---- mobile adaptation state (plan android-gui-mobile) ----
-// D2: the `⋯` overflow menu. Desktop never renders it (CSS hides the button
-// and the menu below 640px only), so desktop behaviour is unchanged.
-const overflowMenuOpen = ref(false)
-function closeOverflowMenu() {
-  overflowMenuOpen.value = false
+const menu = ref<'recent' | 'more' | null>(null)
+const menuPanel = ref<HTMLElement | null>(null)
+let menuTrigger: HTMLElement | null = null
+
+function showMenu(which: 'recent' | 'more', event: Event) {
+  menuTrigger = event.currentTarget as HTMLElement
+  menu.value = which
+  nextTick(() => menuPanel.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus())
 }
-function toggleOverflowMenu() {
-  overflowMenuOpen.value = !overflowMenuOpen.value
+
+function closeMenu() {
+  if (!menu.value) return
+  menu.value = null
+  menuTrigger?.focus({ preventScroll: true })
 }
+
+function onPanelBlur(event: FocusEvent) {
+  if (event.relatedTarget && !menuPanel.value?.contains(event.relatedTarget as Node)) menu.value = null
+}
+
+watch(isPhone, closeMenu)
+function openFromToolbar(event: Event) {
+  if (isPhone.value && recents.value.length) showMenu('recent', event)
+  else open()
+}
+
+const saving = ref(false)
+const saveError = ref('')
+const retryAs = ref(false)
+const fileSuffix = computed(() => displayPath.value.match(/\.[^./]{1,10}$/)?.[0] || '')
+const saveLabel = computed(() => saving.value ? '保存中…' : dirty.value ? '未保存' : filePath.value ? '已保存' : '')
+const themeLabel = computed(() => theme.value === 'dark' ? '亮色' : '暗色')
+
 // D3: on a phone the outline is an overlay drawer; clicking an entry closes it
 // so the reader lands back on the content. Desktop keeps the docked column.
 function gotoOutlineMobile(o: OutlineItem) {
@@ -378,10 +418,11 @@ function computeMatches() {
 watch(findText, () => {
   computeMatches()
   applyFindHighlights()
-  if (matchPositions.value.length) gotoMatch(matchIndex.value, false)
+  if (matchPositions.value.length) gotoMatch(matchIndex.value)
 })
 
 function openFind() {
+  closeMenu()
   findVisible.value = true
   computeMatches()
   nextTick(() => {
@@ -390,7 +431,7 @@ function openFind() {
   })
   if (matchPositions.value.length) {
     applyFindHighlights()
-    gotoMatch(matchIndex.value, false)
+    gotoMatch(matchIndex.value)
   }
 }
 
@@ -407,14 +448,15 @@ function findNext(back: boolean) {
   gotoMatch(back ? matchIndex.value - 1 : matchIndex.value + 1, false)
 }
 
-function gotoMatch(i: number, focusEditor = true) {
+function gotoMatch(i: number, keepInput = true) {
   const idxs = matchPositions.value
   if (!idxs.length) return
   matchIndex.value = ((i % idxs.length) + idxs.length) % idxs.length
   const pos = idxs[matchIndex.value]
   const len = findText.value.length
   if (viewMode.value !== 'preview' && editorView) {
-    if (focusEditor || viewMode.value === 'edit') editorView.focus()
+    // Typing a partial match must not send the remaining keystrokes into the document.
+    if (!keepInput && viewMode.value === 'edit') editorView.focus()
     // Lock before dispatch: the programmatic editor scroll must not win the
     // race against the preview mark centering below.
     scrollLockUntil = Date.now() + 60
@@ -534,6 +576,7 @@ function updateTitle() {
 
 function markDirty() {
   const wasClean = !dirty.value
+  if (wasClean) status.value = ''
   dirty.value = true
   SetDirty(true).catch(() => {})
   updateTitle()
@@ -640,15 +683,28 @@ function abandonDraftFor(path: string) {
     .catch(() => {})
 }
 
+function editorState(text: string) {
+  return createMarkdownState(text, theme.value === 'dark', (t) => { source.value = t })
+}
+
+function loadEditorDocument(text: string) {
+  readingAnchor = null
+  saveError.value = ''
+  status.value = ''
+  closeMenu()
+  // A fresh state clears undo AND redo, even for files with identical contents.
+  const state = editorState(text)
+  editorView?.setState(state)
+  // Use CodeMirror's LF offsets for find and stats. SaveFile restores fileNewline.
+  source.value = state.doc.toString()
+}
+
 function applyLoaded(r: OpenResultLike) {
+  // Discard the previous draft only after the picker and read succeeded.
+  if (dirty.value) abandonDraftFor(filePath.value)
   loadingFile = true
   filePath.value = r.path
-  // Feed the doc through the editor so its DOM/undo state stays authoritative;
-  // the update listener mirrors it back into `source`. loadingFile holds the
-  // source watcher off (watchers flush before the setTimeout below runs), so a
-  // freshly opened file is not marked dirty.
-  if (editorView) replaceEditorDoc(editorView, r.content)
-  if (source.value !== r.content) source.value = r.content
+  loadEditorDocument(r.content)
   fileEnc.value = r.encoding || 'utf-8'
   fileNewline.value = r.newline || 'lf'
   // SAF-derived state (Android): a document whose provider reports no
@@ -705,12 +761,7 @@ function confirmSwitch() {
   const action = pendingSwitchAction.value
   pendingSwitchAction.value = null
   switchConfirmVisible.value = false
-  if (!action) return
-  // Proceeding abandons the current doc's unsaved content: drop its draft
-  // first so no pending autosave can resurrect it (todo 10c).
-  abandonDraftFor(filePath.value)
-  if (dirty.value) markClean() // content is being discarded; cancel pending timers via markDirty path later
-  action()
+  action?.()
 }
 
 function cancelSwitch() {
@@ -721,12 +772,12 @@ function cancelSwitch() {
 // Body of the mdview:open-text handler (todo 18): load the shared text as an
 // unnamed, dirty, writable document. Called only through requestSwitch.
 function applyOpenText(payload: OpenTextPayload) {
+  if (dirty.value) abandonDraftFor(filePath.value)
   loadingFile = true
   filePath.value = payload.filePath
   currentName.value = ''
   readonly.value = false
-  if (editorView) replaceEditorDoc(editorView, payload.content)
-  if (source.value !== payload.content) source.value = payload.content
+  loadEditorDocument(payload.content)
   markDirty()
   imageRoot.value = extractImageRoot(payload.content)
   imageCache.clear()
@@ -734,40 +785,44 @@ function applyOpenText(payload: OpenTextPayload) {
   setTimeout(() => { loadingFile = false }, 0)
 }
 
-async function open() {
+function open() {
+  closeMenu()
   requestSwitch(() => { void openFileDialog() })
 }
 
-async function save() {
-  // Untitled documents and read-only SAF documents (no FLAG_SUPPORTS_WRITE)
-  // have nowhere to write: both route through saveAs() (plan todo 10(g2)).
-  if (saveAction({ filePath: filePath.value, readonly: readonly.value }) === 'saveAs') {
-    await saveAs()
-    return
-  }
-  try {
-    await SaveFile(filePath.value, source.value, fileEnc.value, fileNewline.value)
-    markClean()
-    // Successful manual save supersedes the draft: abandonDraftFor clears the
-    // stored file, cancels pending timers and invalidates any in-flight write
-    // (token bump) — the same resurrection guard as the abandon paths.
-    abandonDraftFor(filePath.value)
-    status.value = '已保存 ' + new Date().toLocaleTimeString()
-  } catch (e: any) {
-    await handleUnmappableSave(e)
-  }
+function save() {
+  return writeDocument(saveAction({ filePath: filePath.value, readonly: readonly.value }) === 'saveAs')
 }
 
-// 另存为：弹原生保存对话框选路径。无路径文档的首次保存也走这里——没有它，
-// "保存并退出"对无标题文档是死路（无处可写，退出弹窗关不掉）。
-async function saveAs() {
+function saveAs() {
+  return writeDocument(true)
+}
+
+async function writeDocument(asNew: boolean) {
+  if (saving.value) return
+  saving.value = true
   try {
-    const p = await PickSavePath(displayPath.value)
-    if (!p) return
-    await SaveFile(p, source.value, fileEnc.value, fileNewline.value)
-    await finalizeSaveAs(p)
-  } catch (e: any) {
-    await handleUnmappableSave(e)
+    const path = asNew ? await PickSavePath(displayPath.value) : filePath.value
+    if (!path) return
+    const text = source.value
+    const originalPath = filePath.value
+    await SaveFile(path, text, fileEnc.value, fileNewline.value)
+    // A delayed write must never mark newer edits or another document clean.
+    if (originalPath !== filePath.value || text !== source.value) return
+    saveError.value = ''
+    status.value = ''
+    if (asNew) await finalizeSaveAs(path)
+    else {
+      markClean()
+      abandonDraftFor(path)
+    }
+  } catch (e: unknown) {
+    if (!/cancelled/i.test(String(e))) {
+      retryAs.value = asNew
+      await handleUnmappableSave(e)
+    }
+  } finally {
+    saving.value = false
   }
 }
 
@@ -780,7 +835,8 @@ async function finalizeSaveAs(p: string) {
   abandonDraftFor(p)
   if (oldPath) abandonDraftFor(oldPath)
   else abandonDraftFor('')
-  status.value = '已保存 ' + new Date().toLocaleTimeString()
+  saveError.value = ''
+  status.value = ''
   // A successful save-as rebinds filePath to a new (writable) document: the
   // read-only flag no longer applies, and the toolbar name must follow the new
   // file (plan todo 10(g1), review D1/Momus#1). The name is re-read from the
@@ -788,7 +844,8 @@ async function finalizeSaveAs(p: string) {
   readonly.value = false
   await refreshRecents()
   const entry = recents.value.find((e) => e.id === p)
-  if (entry) currentName.value = entry.name
+  currentName.value = entry?.name || ''
+  updateTitle()
 }
 
 // A SaveFile rejection carrying `encoding-unmappable` means the document is
@@ -798,7 +855,7 @@ async function finalizeSaveAs(p: string) {
 async function handleUnmappableSave(e: unknown) {
   const message = e instanceof Error ? e.message : String(e)
   if (remedyForToken(message) !== 'save-as-utf8') {
-    status.value = message
+    saveError.value = message
     return
   }
   saveAsUtf8ConfirmVisible.value = true
@@ -811,6 +868,7 @@ function confirmSaveAsUtf8() {
 
 async function runSaveAsUtf8Remedy() {
   const prevEnc = fileEnc.value
+  saving.value = true
   const result = await saveAsUtf8(
     {
       setFileEnc: (enc) => { fileEnc.value = enc },
@@ -820,7 +878,13 @@ async function runSaveAsUtf8Remedy() {
     displayPath.value,
     source.value,
     fileNewline.value,
-  )
+  ).catch((error: unknown) => {
+    if (!/cancelled/i.test(String(error))) {
+      retryAs.value = true
+      saveError.value = String(error)
+    }
+    return { saved: false, path: null }
+  }).finally(() => { saving.value = false })
   if (result.saved && result.path) {
     await finalizeSaveAs(result.path)
   } else {
@@ -842,17 +906,12 @@ function confirmExit() {
 async function saveAndExit() {
   await save()
   if (!dirty.value) ConfirmExit()
+  else exitConfirmVisible.value = false
 }
 
 async function reloadFromDisk() {
   fileChangedVisible.value = false
-  if (filePath.value) {
-    // Reloading abandons local edits: clear the draft + pending timers first
-    // (todo 10c) so the on-disk content can't be overwritten by a stale save
-    // (ORACLE-M3: also blocked by the dirty===true triple guard).
-    abandonDraftFor(filePath.value)
-    await loadPath(filePath.value)
-  }
+  if (filePath.value) await loadPath(filePath.value)
 }
 
 async function refreshRecents() {
@@ -863,25 +922,18 @@ async function refreshRecents() {
   }
 }
 
-function onRecentChange(e: Event) {
-  const sel = e.target as HTMLSelectElement
-  const p = sel.value
-  sel.selectedIndex = 0
-  // Sentinel option "清空记录" (todo 11): wipe the whole list, no confirm dialog
-  // (low-value data). After clearing, the v-if hides the select — the status
-  // bar is the only feedback. Must be handled BEFORE requestSwitch.
-  if (p === '__clear__') {
-    ClearRecents()
-      .then(() => {
-        recents.value = []
-        status.value = '已清空最近记录'
-      })
-      .catch((err: unknown) => {
-        status.value = String(err)
-      })
-    return
+async function clearRecentList() {
+  try {
+    await ClearRecents()
+    recents.value = []
+    status.value = '已清空最近记录'
+  } catch (err: unknown) {
+    status.value = String(err)
   }
-  if (p) requestSwitch(() => { void loadPath(p) })
+}
+
+function openRecent(path: string) {
+  requestSwitch(() => { void loadPath(path) })
 }
 
 // Route clicks inside the preview via delegation. Priority order:
@@ -989,6 +1041,7 @@ function render() {
   try {
     previewHtml.value = renderMarkdown(source.value)
     outline.value = extractOutline(source.value)
+    if (loadingFile) activeOutlineLine.value = outline.value[0]?.line || 0
     computeStats(source.value)
   } catch (e: unknown) {
     // Keep the previous preview intact so the user doesn't lose context; just
@@ -997,7 +1050,17 @@ function render() {
     return
   }
   nextTick(() => {
-    if (el) el.scrollTop = st
+    el?.querySelectorAll('table').forEach(table => {
+      if (table.parentElement?.classList.contains('table-scroll')) return
+      const wrap = document.createElement('div')
+      wrap.className = 'table-scroll'
+      table.replaceWith(wrap)
+      wrap.appendChild(table)
+    })
+    if (el) {
+      el.scrollTop = st
+      if (viewMode.value === 'preview') rememberReadingPosition(el)
+    }
     // Order matters: mermaid replaces <pre> blocks, so it MUST run (awaited)
     // before copy buttons are injected, and both before images resolve.
     void (async () => {
@@ -1317,7 +1380,7 @@ function updateActiveOutline(line: number) {
 // Split-pane scroll sync, mapped through the data-source-line anchors the
 // markdown pipeline stamps on every block element.
 function onEditorScroll() {
-  if (viewMode.value !== 'split') return
+  if (viewMode.value !== 'split' && !(viewMode.value === 'edit' && outlineVisible.value)) return
   if (Date.now() < scrollLockUntil) return
   const view = editorView
   const pv = previewEl.value
@@ -1330,7 +1393,34 @@ function onEditorScroll() {
     view.posAtCoords({ x: rect.left + 10, y: rect.top + 4 }, false),
     view.state.doc.length,
   )
-  scrollPreviewToLine(view.state.doc.lineAt(Math.max(0, pos)).number)
+  const line = view.state.doc.lineAt(Math.max(0, pos)).number
+  if (viewMode.value === 'split') scrollPreviewToLine(line)
+  else updateActiveOutline(line)
+}
+
+// Remember the visible block, since a pixel offset points at different text
+// once paragraphs reflow on rotation. The preview's direct children are in order.
+let readingAnchor: { block: Element; fraction: number } | null = null
+function rememberReadingPosition(pv: HTMLElement) {
+  readingAnchor = null
+  if (!pv.scrollTop || !pv.children.length) return
+  const top = pv.getBoundingClientRect().top
+  let lo = 0, hi = pv.children.length
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1
+    if (pv.children[mid].getBoundingClientRect().top <= top + 1) lo = mid
+    else hi = mid
+  }
+  const block = pv.children[lo]
+  const rect = block.getBoundingClientRect()
+  readingAnchor = { block, fraction: (top - rect.top) / Math.max(rect.height, 1) }
+}
+
+function restoreReadingPosition() {
+  const pv = previewEl.value
+  if (!pv || viewMode.value !== 'preview' || !readingAnchor?.block.isConnected) return
+  const rect = readingAnchor.block.getBoundingClientRect()
+  pv.scrollTop += rect.top - pv.getBoundingClientRect().top + rect.height * readingAnchor.fraction
 }
 
 function onPreviewScroll() {
@@ -1338,10 +1428,11 @@ function onPreviewScroll() {
   // split-sync guards below would return early and the bar would freeze.
   const pvProgress = previewEl.value
   if (pvProgress) {
+    if (viewMode.value === 'preview') rememberReadingPosition(pvProgress)
     const max = pvProgress.scrollHeight - pvProgress.clientHeight
     progressPct.value = max > 0 ? Math.min(100, (pvProgress.scrollTop / max) * 100) : 0
   }
-  if (viewMode.value !== 'split') return
+  if (viewMode.value !== 'split' && !outlineVisible.value) return
   if (Date.now() < scrollLockUntil) return
   const view = editorView
   const pv = previewEl.value
@@ -1355,6 +1446,7 @@ function onPreviewScroll() {
     else break
   }
   updateActiveOutline(line)
+  if (viewMode.value !== 'split') return
   scrollLockUntil = Date.now() + 60
   const pos = view.state.doc.line(Math.min(line, view.state.doc.lines)).from
   view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 0 }) })
@@ -1417,7 +1509,8 @@ function gotoOutline(o: OutlineItem) {
     if (toExpand.size !== collapsedLevels.value.size) collapsedLevels.value = toExpand
   }
   const el = previewEl.value?.querySelector('[id="' + CSS.escape(o.slug) + '"]')
-  if (el) {
+  activeOutlineLine.value = o.line
+  if (el && viewMode.value !== 'edit') {
     el.scrollIntoView({ behavior: 'smooth' })
     return
   }
@@ -1466,21 +1559,22 @@ function onKeydown(e: KeyboardEvent) {
     else findNext(e.shiftKey)
     return
   }
-  if (k === 'escape') {
-    if (lightboxVisible.value) {
-      e.preventDefault()
-      closeLightbox()
-    } else if (findVisible.value) {
-      e.preventDefault()
-      closeFind()
-    } else if (exitConfirmVisible.value) {
-      exitConfirmVisible.value = false
-    } else if (overflowMenuOpen.value) {
-      // The `⋯` menu is the phone-only dropdown; Esc must dismiss it like any
-      // other overlay (the scrim handles the tap-outside case).
-      overflowMenuOpen.value = false
-    }
-  }
+  if (k === 'escape') dismissPanel(e)
+}
+
+// Esc and the Android system back action dismiss one layer, topmost first.
+function dismissPanel(event: Event) {
+  if (lightboxVisible.value) closeLightbox()
+  else if (draftRecoverVisible.value) rejectRecoverDraft()
+  else if (saveAsUtf8ConfirmVisible.value) saveAsUtf8ConfirmVisible.value = false
+  else if (switchConfirmVisible.value) cancelSwitch()
+  else if (fileChangedVisible.value) fileChangedVisible.value = false
+  else if (exitConfirmVisible.value) exitConfirmVisible.value = false
+  else if (isPhone.value && outlineVisible.value) outlineVisible.value = false
+  else if (menu.value) closeMenu()
+  else if (findVisible.value) closeFind()
+  else return
+  event.preventDefault()
 }
 
 onMounted(async () => {
@@ -1490,6 +1584,7 @@ onMounted(async () => {
   const envProblem = probeDomEnvironment(window)
   if (envProblem) status.value = envProblem
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('mdview:back', dismissPanel)
   // D4: track the 640px breakpoint so a resize can never leave a phone in
   // split mode (see onWindowResize). matchMedia is the authoritative source;
   // the listener keeps the reactive flag in sync on rotation / window resize.
@@ -1499,9 +1594,7 @@ onMounted(async () => {
   }
   window.addEventListener('resize', onWindowResize)
   if (editorHost.value) {
-    editorView = createMarkdownEditor(editorHost.value, source.value, theme.value === 'dark', (t) => {
-      source.value = t
-    })
+    editorView = new EditorView({ parent: editorHost.value, state: editorState(source.value) })
     editorView.scrollDOM.addEventListener('scroll', onEditorScroll)
   }
   // All five bridge event handlers are registered in the testable module
@@ -1514,8 +1607,9 @@ onMounted(async () => {
       if (loadingFile || !filePath.value) return
       if (!dirty.value) {
         // Not modified locally — follow the disk silently.
-        loadPath(filePath.value)
-        status.value = '文件已在磁盘上更新，已重新加载'
+        void loadPath(filePath.value).then(ok => {
+          if (ok) status.value = '文件已在磁盘上更新，已重新加载'
+        })
       } else {
         fileChangedVisible.value = true
       }
@@ -1526,8 +1620,8 @@ onMounted(async () => {
       // stays visible above the keyboard. Never during IME composition — that
       // would fight cm-editor.ts's composing-period skip logic.
       document.documentElement.style.setProperty(IME_HEIGHT_CSS_VAR, cssValue)
-      if (editorView && !editorView.composing && cssValue !== '0px') {
-        editorView.contentDOM.scrollIntoView({ block: 'nearest' })
+      if (editorView?.hasFocus && !editorView.composing && cssValue !== '0px') {
+        editorView.dispatch({ effects: EditorView.scrollIntoView(editorView.state.selection.main.head) })
       }
     },
     openText: (payload) => {
@@ -1570,6 +1664,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('mdview:back', dismissPanel)
   window.removeEventListener('resize', onWindowResize)
   phoneMediaQuery?.removeEventListener('change', onPhoneMediaChange)
   imageObserver?.disconnect()
@@ -1588,88 +1683,77 @@ onBeforeUnmount(() => {
       <span>{{ updateTipText }}</span>
       <button class="update-tip-close" title="关闭" @click.stop="dismissUpdateTip">✕</button>
     </div>
-    <div class="toolbar">
-      <button @click="open">打开</button>
-      <button @click="save">保存</button>
-      <!-- Desktop keeps its inline 另存为 exactly where the pre-change template
-           had it (between 保存 and 查找). Phones hide it via .desktop-only and
-           get it from the `⋯` overflow menu, which holds 另存为 / 大纲 / 暗色 /
-           检查更新; the `⋯` wrapper itself is mobile-only. 分屏 is hidden on
-           phones entirely (D4) — it stays inline on desktop. -->
-      <button class="desktop-only" @click="saveAs">另存为</button>
-      <!-- Touch entry for find (todo 16): desktop keeps Ctrl+F; this reuses openFind(). -->
-      <button @click="openFind">查找</button>
-      <span class="seg">
-        <button :class="{ active: viewMode === 'edit' }" @click="setViewMode('edit')">编辑</button>
-        <!-- D4: split is desktop/tablet only; the button is hidden < 640px. -->
-        <button class="split-btn" :class="{ active: viewMode === 'split' }" @click="setViewMode('split')">分屏</button>
-        <button :class="{ active: viewMode === 'preview' }" @click="setViewMode('preview')">预览</button>
-      </span>
-      <button class="desktop-only" :class="{ active: outlineVisible }" @click="outlineVisible = !outlineVisible">大纲</button>
-      <button class="desktop-only" @click="theme = theme === 'dark' ? 'light' : 'dark'">
-        {{ theme === 'dark' ? '亮色' : '暗色' }}
-      </button>
-      <button class="desktop-only" :disabled="checkingUpdate" @click="manualCheckUpdate">
-        {{ checkingUpdate ? '检查中…' : '检查更新' }}
-      </button>
-      <!-- D2: `⋯` overflow menu, phones only (CSS-scoped). -->
-      <div class="overflow-wrap mobile-only">
-        <button class="overflow-btn" :class="{ active: overflowMenuOpen }" title="更多" @click="toggleOverflowMenu">⋯</button>
-        <!-- Standard dropdown dismissal: a transparent fixed scrim sits under the
-             menu (z 60 < menu 70) and above the page, so any tap outside the menu
-             lands on the scrim and closes it. The `⋯` button is covered too, so
-             re-tapping it closes — the same outcome as toggleOverflowMenu. -->
-        <div v-if="overflowMenuOpen" class="overflow-scrim" @click="closeOverflowMenu"></div>
-        <div v-if="overflowMenuOpen" class="overflow-menu">
-          <button @click="saveAs(); closeOverflowMenu()">另存为</button>
-          <button :class="{ active: outlineVisible }" @click="outlineVisible = !outlineVisible; closeOverflowMenu()">大纲</button>
-          <button @click="theme = theme === 'dark' ? 'light' : 'dark'; closeOverflowMenu()">
-            {{ theme === 'dark' ? '亮色' : '暗色' }}
-          </button>
-          <button :disabled="checkingUpdate" @click="manualCheckUpdate(); closeOverflowMenu()">
-            {{ checkingUpdate ? '检查中…' : '检查更新' }}
-          </button>
-        </div>
+    <nav class="toolbar" aria-label="文档工具">
+      <div class="file-actions">
+        <button title="打开 (Ctrl+O)" :aria-expanded="isPhone ? menu === 'recent' : undefined" @click="openFromToolbar">
+          <ToolbarIcon name="open"/>打开
+        </button>
+        <button v-if="!isPhone" class="recent-trigger" aria-label="最近文件" title="最近文件"
+          :disabled="!recents.length" :aria-expanded="menu === 'recent'" @click="showMenu('recent', $event)">
+          <ToolbarIcon name="down"/>
+        </button>
+        <button :disabled="saving" title="保存 (Ctrl+S)" @click="save">
+          <ToolbarIcon :name="readonly ? 'saveAs' : 'save'"/>{{ readonly ? '另存为' : '保存' }}
+        </button>
+        <button v-if="!readonly" class="wide" :disabled="saving" title="另存为 (Ctrl+Shift+S)" @click="saveAs">
+          <ToolbarIcon name="saveAs"/>另存为
+        </button>
+        <button :aria-pressed="findVisible" title="查找 (Ctrl+F)" @click="openFind"><ToolbarIcon name="find"/>查找</button>
       </div>
-      <select v-if="recents.length" class="recents" @change="onRecentChange">
-        <option disabled selected>最近文件</option>
-        <option v-for="entry in recents" :key="entry.id" :value="entry.id">{{ entry.name }}</option>
-        <option value="__clear__">清空记录</option>
-      </select>
-      <!-- Trailing info line (F3/F4/F5): on desktop .statusline is
-           `display: contents`, so enc/path/stats/status stay direct flex items
-           of .toolbar exactly as before. On phones it wraps to its own line so
-           the feedback channel (.status) and the byte-fidelity encoding label
-           (.enc) stay visible while .path gets real width. -->
-      <span class="statusline">
-        <span class="enc">{{ fileEnc }}</span>
-        <span class="path"><span v-if="dirty" class="dirty-dot">● </span>{{ displayPath }}</span>
-        <span class="stats">{{ stats.words }} 字 · {{ stats.chars }} 字符</span>
-        <span class="status">{{ status }}</span>
-      </span>
-      <!-- Reading progress: hidden in edit mode (no preview scrolling there). -->
+      <div class="seg" role="group" aria-label="视图">
+        <button :aria-pressed="viewMode === 'edit'" @click="setViewMode('edit')"><ToolbarIcon name="edit"/>编辑</button>
+        <button v-if="!isPhone" class="split-btn" :aria-pressed="viewMode === 'split'" @click="setViewMode('split')">
+          <ToolbarIcon name="split"/>分屏
+        </button>
+        <button :aria-pressed="viewMode === 'preview'" @click="setViewMode('preview')"><ToolbarIcon name="preview"/>预览</button>
+      </div>
+      <div class="view-actions">
+        <button v-if="!isPhone" :aria-pressed="outlineVisible" @click="outlineVisible = !outlineVisible">
+          <ToolbarIcon name="outline"/>大纲
+        </button>
+        <button class="wide" @click="theme = theme === 'dark' ? 'light' : 'dark'">
+          <ToolbarIcon :name="theme === 'dark' ? 'light' : 'dark'"/>{{ themeLabel }}
+        </button>
+        <button class="overflow-btn" aria-label="更多" title="更多" :aria-expanded="menu === 'more'" @click="showMenu('more', $event)">
+          <ToolbarIcon name="more"/><span v-if="isPhone">更多</span>
+        </button>
+      </div>
+      <div v-if="menu" class="overflow-scrim" @click="closeMenu"></div>
+      <div v-if="menu" ref="menuPanel" class="overflow-menu" :class="{ recents: menu === 'recent' }"
+        @click="closeMenu" @focusout="onPanelBlur">
+        <template v-if="menu === 'recent'">
+          <button v-if="isPhone" @click="open"><ToolbarIcon name="open"/>从设备选择</button>
+          <div class="menu-caption">最近文件</div>
+          <button v-for="entry in recents" :key="entry.id" :title="entry.name" @click="openRecent(entry.id)">
+            <span>{{ entry.name }}</span>
+          </button>
+          <button class="clear-recents" @click="clearRecentList">清空记录</button>
+        </template>
+        <template v-else>
+          <button v-if="!readonly" class="compact" :disabled="saving" @click="saveAs"><ToolbarIcon name="saveAs"/>另存为</button>
+          <button v-if="isPhone" @click="outlineVisible = true"><ToolbarIcon name="outline"/>大纲</button>
+          <button class="compact" @click="theme = theme === 'dark' ? 'light' : 'dark'">
+            <ToolbarIcon :name="theme === 'dark' ? 'light' : 'dark'"/>{{ themeLabel }}
+          </button>
+          <button :disabled="checkingUpdate" @click="manualCheckUpdate">
+            <ToolbarIcon name="update"/>{{ checkingUpdate ? '检查中…' : '检查更新' }}
+          </button>
+          <div v-if="isPhone" class="menu-caption stats">{{ stats.words }} 字 · {{ stats.chars }} 字符 · {{ fileNewline.toUpperCase() }}</div>
+        </template>
+      </div>
       <div v-if="viewMode !== 'edit'" class="progress-track">
         <div class="progress-bar" :style="{ width: progressPct + '%' }"></div>
       </div>
-      <!-- Findbar lives inside .toolbar and anchors to its bottom edge
-           (todo 16): it tracks toolbar height across touch wrapping and the
-           future safe-area paddingTop (todo 17) without hardcoded offsets. -->
-      <div v-if="findVisible" class="findbar">
-        <input
-          ref="findInputEl"
-          v-model="findText"
-          placeholder="查找..."
-          spellcheck="false"
-          @keydown.enter.prevent="findNext($event.shiftKey)"
-          @keydown.esc.stop="closeFind"
-        />
-        <span class="find-count">
-          {{ findText ? (matchPositions.length ? (findCapped ? '500+' : (matchIndex + 1) + '/' + matchPositions.length) : '无结果') : '' }}
-        </span>
-        <button title="上一个 (Shift+F3)" @click="findNext(true)">↑</button>
-        <button title="下一个 (F3 / Enter)" @click="findNext(false)">↓</button>
-        <button title="关闭 (Esc)" @click="closeFind">✕</button>
-      </div>
+    </nav>
+    <div v-if="findVisible" class="findbar" role="search">
+      <input ref="findInputEl" v-model="findText" placeholder="查找..." aria-label="查找内容"
+        spellcheck="false" @keydown.enter.prevent="findNext($event.shiftKey)"/>
+      <span class="find-count" aria-live="polite">
+        {{ findText ? (matchPositions.length ? (findCapped ? '500+' : (matchIndex + 1) + '/' + matchPositions.length) : '无结果') : '' }}
+      </span>
+      <button title="上一个 (Shift+F3)" aria-label="上一个" @click="findNext(true)"><ToolbarIcon name="up"/></button>
+      <button title="下一个 (F3 / Enter)" aria-label="下一个" @click="findNext(false)"><ToolbarIcon name="down"/></button>
+      <button title="关闭 (Esc)" aria-label="关闭查找" @click="closeFind"><ToolbarIcon name="close"/></button>
     </div>
     <div class="main" :class="'mode-' + viewMode">
       <div class="editor" ref="editorHost"></div>
@@ -1686,7 +1770,7 @@ onBeforeUnmount(() => {
            column and the plain gotoOutline. -->
       <div v-if="outlineVisible && isPhone" class="outline-mask" @click="outlineVisible = false"></div>
       <div v-if="outlineVisible" class="outline" :class="{ 'outline-drawer': isPhone }">
-        <div class="outline-title">大纲</div>
+        <div class="outline-title">文档大纲</div>
         <div v-if="!outline.length" class="outline-empty">（无标题）</div>
         <div
           v-for="vo in visibleOutline"
@@ -1694,15 +1778,35 @@ onBeforeUnmount(() => {
           class="outline-item"
           :class="['lv' + vo.item.level, { active: vo.item.line === activeOutlineLine }]"
           :style="{ paddingLeft: (vo.item.level - 1) * 14 + 8 + 'px' }"
-          @click="isPhone ? gotoOutlineMobile(vo.item) : gotoOutline(vo.item)"
-        ><span
-            v-if="outlineHasChildren(vo.idx)"
-            class="outline-arrow"
+        >
+          <button v-if="outlineHasChildren(vo.idx)" class="outline-arrow"
             :class="{ collapsed: collapsedLevels.has(vo.item.level) }"
-            title="折叠/展开该层级"
-            @click="toggleOutlineLevel(vo.item.level, $event)"
-          >▾</span>{{ vo.item.text }}</div>
+            :aria-expanded="!collapsedLevels.has(vo.item.level)" title="折叠/展开该层级"
+            @click="toggleOutlineLevel(vo.item.level, $event)">▾</button>
+          <button class="outline-link" :title="vo.item.text" @click="isPhone ? gotoOutlineMobile(vo.item) : gotoOutline(vo.item)">
+            {{ vo.item.text }}
+          </button>
+        </div>
       </div>
+    </div>
+    <footer class="statusline">
+      <span class="path" :title="displayPath">
+        <span v-if="dirty" class="dirty-dot" aria-label="未保存">●</span>
+        <span class="stem">{{ displayPath.slice(0, displayPath.length - fileSuffix.length) }}</span>{{ fileSuffix }}
+      </span>
+      <span v-if="readonly" class="readonly">只读</span>
+      <span v-if="!isPhone" class="stats">{{ stats.words }} 字 · {{ stats.chars }} 字符</span>
+      <span class="enc">{{ fileEnc.toUpperCase() }}</span>
+      <span v-if="!isPhone" class="newline">{{ fileNewline.toUpperCase() }}</span>
+      <span class="status" :class="{ failed: saveError }" role="status">
+        <ToolbarIcon v-if="!dirty && !saving && filePath && !status && !saveError" name="ok"/>
+        {{ saving ? saveLabel : saveError ? '保存失败' : status || saveLabel }}
+      </span>
+    </footer>
+    <div v-if="saveError" class="save-error" role="alert">
+      <span>{{ saveError }}</span>
+      <button :disabled="saving" @click="writeDocument(retryAs)">重试</button>
+      <button :disabled="saving" @click="saveAs">另存为</button>
     </div>
     <div v-if="exitConfirmVisible" class="modal-mask">
       <div class="modal">
@@ -1765,224 +1869,246 @@ onBeforeUnmount(() => {
 
 <style>
 .app {
-  --bg: #ffffff;
-  --fg: #222222;
-  --muted: #666666;
-  --faint: #888888;
-  --panel: #f3f3f3;
-  --border: #dddddd;
-  --hover: #e8f1ff;
-  --accent: #d5e5ff;
-  --accent-border: #9cc2f0;
-  --code-bg: #f6f8fa;
-  --input-bg: #ffffff;
-  --ok: #0a8f3c;
-
+  --bg: #fff;
+  --fg: #1c293f;
+  --muted: #5a6982;
+  --faint: #657694;
+  --panel: #f5f7fc;
+  --border: #e0e5ef;
+  --hover: #eef3fb;
+  --accent: #e7edfc;
+  --current-line: #547cdf10;
+  --selection: #bdd6ff;
+  --accent-border: #304e9a;
+  --code-bg: #f3f6fb;
+  --paper: #fafbfe;
+  --ok: #076e68;
+  --tint: #edf8f6;
+  --rule: #32b4a9;
+  --danger: #ab302b;
+  --input-bg: var(--bg);
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: 100%;
   background: var(--bg);
   color: var(--fg);
-  position: relative;
+  -webkit-tap-highlight-color: transparent;
 }
 .app.dark {
-  --bg: #1e1e1e;
-  --fg: #d4d4d4;
-  --muted: #a0a0a0;
-  --faint: #858585;
-  --panel: #252526;
-  --border: #3c3c3c;
-  --hover: #2a2d2e;
-  --accent: #094771;
-  --accent-border: #0e639c;
-  --code-bg: #1b1b1b;
-  --input-bg: #1e1e1e;
-  --ok: #4ec98a;
+  color-scheme: dark;
+  --bg: #141c2d;
+  --fg: #e7edf9;
+  --muted: #b4c1d7;
+  --faint: #98abc8;
+  --panel: #1c263a;
+  --border: #334159;
+  --hover: #253451;
+  --accent: #2c4065;
+  --current-line: #89b2ff14;
+  --selection: #375889;
+  --accent-border: #b6cbff;
+  --code-bg: #1c293e;
+  --paper: #151e31;
+  --ok: #84f3db;
+  --tint: #193236;
+  --rule: #53cbbc;
+  --danger: #ffaaa2;
 }
 * { box-sizing: border-box; }
-html, body, #app { height: 100%; margin: 0; }
-body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
-/* Mobile defect #11 (plan android-gui-mobile): WebView text inflation, tap
-   flash and pull-to-refresh chain-scrolling. All three are no-ops on desktop
-   WebView2 (it ignores -webkit-text-size-adjust at these values and has no
-   touch scrolling), so desktop rendering is unchanged. */
 html { -webkit-text-size-adjust: 100%; }
-.app { -webkit-tap-highlight-color: transparent; }
-.editor, .preview, .outline { overscroll-behavior: contain; }
-/* D2 helper classes: the same buttons exist once in the template; CSS decides
-   which copy is visible per layout. Desktop shows .desktop-only, phones show
-   .mobile-only — scoped below so neither leaks. */
-.mobile-only { display: none; }
-.desktop-only { display: inline-flex; }
-.toolbar { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-.toolbar button { padding: 4px 12px; cursor: pointer; background: var(--input-bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; }
-.toolbar button.active { background: var(--accent); border-color: var(--accent-border); }
-.toolbar button:disabled { opacity: .6; cursor: default; }
-/* Reading progress: 2px bar pinned to the toolbar's bottom edge (todo 7). */
-.progress-track { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: transparent; pointer-events: none; }
-.progress-bar { height: 100%; width: 0; background: var(--accent); }
-/* Update tip bar (todo 4): reuse toolbar/modal variables, never persisted. */
-.update-tip { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 5px 12px; background: var(--accent); border-bottom: 1px solid var(--accent-border); font-size: 13px; cursor: pointer; user-select: none; }
-.update-tip-close { padding: 0 6px; cursor: pointer; background: transparent; color: inherit; border: none; font-size: 12px; }
-.seg { display: inline-flex; }
-.seg button { border-radius: 0; }
-.seg button:first-child { border-radius: 3px 0 0 3px; }
-.seg button:last-child { border-radius: 0 3px 3px 0; }
-.toolbar .recents { max-width: 200px; padding: 3px 6px; background: var(--input-bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; }
-.toolbar .enc { font-size: 12px; color: var(--faint); border: 1px solid var(--border); border-radius: 3px; padding: 1px 6px; }
-.toolbar .path { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 26%; }
-.toolbar .dirty-dot { color: #e8a13c; }
-.toolbar .stats { font-size: 12px; color: var(--faint); }
-.toolbar .status { margin-left: auto; font-size: 12px; color: var(--ok); }
-/* Trailing-info wrapper (F3/F4/F5). Desktop: `display: contents` removes the
-   wrapper's own box, so enc/path/stats/status stay direct flex items of
-   .toolbar and desktop layout is unchanged. Phones turn it into a flex line
-   (see the 640px block below). */
-.statusline { display: contents; }
-.main { flex: 1; display: flex; overflow: hidden; }
-.editor { flex: 1 1 0; min-width: 0; height: 100%; border: none; border-right: 1px solid var(--border); outline: none; overflow: hidden; background: var(--bg); color: var(--fg); }
-.editor .cm-editor { height: 100%; }
-.preview { flex: 1 1 0; min-width: 0; height: 100%; overflow: auto; padding: 20px 28px; }
-.mode-edit .preview { display: none; }
-.mode-edit .editor { border-right: none; }
-.mode-preview .editor { display: none; }
-.outline { flex: 0 0 220px; border-left: 1px solid var(--border); overflow: auto; padding: 8px 0 20px; font-size: 13px; background: var(--panel); }
-.outline-title { font-weight: 600; padding: 4px 10px 8px; color: var(--muted); }
-.outline-item { padding: 3px 8px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg); }
-.outline-item:hover, .outline-item.active { background: var(--hover); }
-.outline-item.lv1 { font-weight: 600; }
-/* Expand/collapse arrow: its own click target, never triggers gotoOutline. */
-.outline-arrow { display: inline-block; width: 14px; text-align: center; color: var(--faint); cursor: pointer; transition: transform .12s ease; }
-.outline-arrow.collapsed { transform: rotate(-90deg); }
-.outline-empty { padding: 6px 10px; color: var(--faint); font-size: 12px; }
-/* Findbar is a child of .toolbar (todo 16): anchored to the toolbar's bottom
-   edge so it tracks touch wrapping and the future safe-area paddingTop
-   (todo 17) instead of a hardcoded top offset. */
-.findbar { position: absolute; top: calc(100% + 2px); right: 16px; display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.18); z-index: 60; }
-.findbar input { width: 180px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 3px; background: var(--input-bg); color: var(--fg); outline: none; }
-.findbar .find-count { font-size: 12px; color: var(--muted); min-width: 44px; text-align: center; }
-.findbar button { padding: 2px 8px; cursor: pointer; background: var(--input-bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; }
-/* Touch accessibility (todo 16): on coarse-pointer devices (Android WebView)
-   every essential control gets a >=48dp hit target. Desktop (pointer: fine)
-   keeps the exact current metrics — no visual or behavioural regression. */
-@media (pointer: coarse) {
-  .toolbar button, .toolbar .recents { min-height: 48px; min-width: 48px; }
-  .toolbar button { padding: 8px 14px; }
-  .findbar input { min-height: 48px; }
-  .findbar button { min-height: 48px; min-width: 48px; padding: 8px 12px; }
-  .outline-item { padding: 15px 8px; }
-  /* Negative-margin trick: the arrow's hit area stretches to the full 48dp row
-     height without changing the row's layout flow. */
-  .outline-arrow { width: 32px; padding: 15px 0; margin: -15px 0; }
-  /* Update-tip dismiss (stress test): the ✕ glyph is ~10x14dp and a mistap next
-     to it opens the download page instead of dismissing (the banner itself is
-     clickable; the close button uses @click.stop). Same negative-margin trick:
-     vertical padding lifts the hit box to 44dp tall, `min-width: 44px` widens
-     it, and the -11px side margins reclaim the min-width growth so the banner's
-     height (28dp) and the button's flow width are unchanged. */
-  .update-tip-close { padding: 15px 6px; margin: -15px -11px; min-width: 44px; }
+body { font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+button, input { font: inherit; color: inherit; }
+button { border: 0; background: none; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+button:focus-visible, input:focus-visible, .outline-item:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: -2px;
 }
+button svg, .status svg { flex: none; }
+.update-tip, .save-error { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 4px 12px; background: var(--accent); font-size: 13px; }
+.update-tip { cursor: pointer; order: -2; }
+.save-error { color: var(--danger); border-top: 1px solid var(--border); }
+.save-error span { overflow-wrap: anywhere; max-height: 22vh; overflow: auto; }
+.save-error button { flex: none; min-height: 30px; text-decoration: underline; }
 
-/* ==========================================================================
-   Mobile adaptation (plan android-gui-mobile). EVERY rule below is scoped to
-   @media (max-width: 640px) — the same breakpoint lib/mobile-ui.ts uses — or
-   extends the existing @media (pointer: coarse) block above. Desktop
-   (pointer: fine, >= 640px) renders exactly as before this block existed.
-   ========================================================================== */
-@media (max-width: 640px) {
-  /* D2: the `⋯` wrapper is the row's only .mobile-only control; the
-     另存为/大纲/暗色/检查更新 copies live inside its menu. The desktop-only
-     inline copies disappear. */
-  .mobile-only { display: inline-flex; }
-  .desktop-only { display: none; }
-  /* F2: the row WRAPS the surviving controls. The former nowrap +
-     overflow-x:auto row hid `⋯` off-screen (x=606) with no scroll indicator,
-     so the overflow menu could never be opened on a 360dp viewport. The
-     tighter padding/gap reclaim the ~25dp needed to keep all six controls on
-     ONE row at 360dp (measured: 327.3dp row end vs 354dp inner right edge);
-     every hit target keeps its coarse-block 48x48 minimum. */
-  .toolbar { flex-wrap: wrap; overflow: visible; padding: 4px 6px; gap: 5px; }
-  /* Buttons must not wrap their CJK labels into vertical stacks: each label
-     stays on one line at its full 48dp hit target and the row wraps instead
-     when the viewport is too narrow (e.g. 320dp). */
-  .toolbar button { white-space: nowrap; flex: 0 0 auto; padding: 8px 11px; }
-  /* F3/F4/F5: enc / path / stats / status wrap onto their own trailing line.
-     Hiding .status made errors silent and hiding .enc contradicted the
-     Android README (iso-8859-1 is documented as visible here); squeezing
-     .path to width 0 hid the filename. All four stay visible instead. */
-  .statusline { display: flex; flex: 1 1 100%; align-items: center; gap: 8px; min-width: 0; }
-  .toolbar .enc { flex: 0 0 auto; }
-  /* .path stays shrinkable as it was. */
-  .toolbar .path { flex: 1 1 auto; min-width: 0; max-width: 100%; }
-  /* Worst-case content: .stats (word/char count, the least important element)
-     yields the space first and ellipsizes; .status (the app's ONLY feedback
-     channel) grows into the free space and never drops below 72dp. */
-  .toolbar .stats { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .toolbar .status { flex: 1 1 auto; min-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* D2: the `⋯` overflow menu. It positions against .toolbar (the wrapper is
-     static, NOT relative) so it always opens flush with the toolbar's right
-     edge. This matters because the wrapped `⋯` entry starts its row at x=8 on
-     a 360dp viewport: a wrapper-anchored menu would render at x=-72 with every
-     label off-screen to the left. Toolbar anchoring is off-screen at no width
-     (min-width 128 < smallest phone width). It is never wider than the
-     viewport either. */
-  .overflow-wrap { display: inline-flex; }
-  .overflow-btn { font-size: 16px; line-height: 1; }
-  /* Tap-outside dismissal scrim (see the template): transparent, fixed, under
-     the menu's z-index 70 so the menu stays clickable while everything else —
-     including the `⋯` button itself — routes the tap to closeOverflowMenu. */
-  .overflow-scrim { position: fixed; inset: 0; z-index: 60; }
-  .overflow-menu {
-    position: absolute; top: calc(100% + 4px); right: 0; z-index: 70;
-    display: flex; flex-direction: column; min-width: 128px;
-    max-width: calc(100vw - 16px);
-    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
-    box-shadow: 0 4px 16px rgba(0,0,0,.18); padding: 4px;
+/* Equal outer columns keep the three modes centered independently of file actions. */
+.toolbar {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  flex: none;
+  min-height: 46px;
+  padding: 0 9px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.file-actions, .view-actions, .seg, .toolbar button, .findbar, .findbar button, .status, .statusline, .path {
+  display: flex;
+  align-items: center;
+}
+.view-actions { justify-self: end; }
+.toolbar button, .findbar button {
+  justify-content: center;
+  gap: 7px;
+  padding: 0 10px;
+  border-radius: 6px;
+  min-height: 32px;
+  white-space: nowrap;
+}
+.toolbar .recent-trigger { padding: 0 4px; margin-right: 7px; }
+.recent-trigger svg { width: 14px; }
+.seg { gap: 3px; background: var(--panel); padding: 3px; border-radius: 9px; color: var(--muted); }
+.seg button { min-height: 28px; padding-inline: 15px; }
+.recent-trigger::after, .overflow-btn::before { content: ""; width: 1px; height: 15px; background: var(--border); }
+@media (hover: hover) {
+  .toolbar button:enabled:hover, .findbar button:hover, .outline-item:hover { background: var(--hover); }
+}
+.toolbar button[aria-pressed="true"], .toolbar button[aria-expanded="true"] {
+  background: var(--accent);
+  color: var(--accent-border);
+  font-weight: 600;
+}
+.toolbar .compact { display: none; }
+.progress-track { position: absolute; inset: auto 0 -1px; height: 2px; pointer-events: none; }
+.progress-bar { height: 100%; background: var(--rule); }
+.overflow-scrim { position: fixed; inset: 0; z-index: 60; }
+.overflow-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 8px;
+  z-index: 70;
+  width: min(224px, 100vw - 16px);
+  max-height: min(430px, 65vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: 0 8px 26px #10244c24;
+}
+.overflow-menu.recents { right: auto; left: 8px; width: min(330px, 100vw - 16px); }
+.overflow-menu button { width: 100%; justify-content: flex-start; gap: 10px; min-height: 36px; }
+.recents button span, .stem { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.menu-caption { padding: 8px 10px; font-size: 12px; color: var(--muted); }
+.clear-recents { border-top: 1px solid var(--border); color: var(--muted); }
+.statusline {
+  flex: none;
+  min-height: 30px;
+  padding: 0 16px;
+  gap: 12px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+}
+.status { order: -1; color: var(--ok); gap: 4px; overflow-wrap: anywhere; max-height: 20vh; overflow: auto; }
+.status svg { width: 15px; }
+.status.failed { color: var(--danger); }
+.path { margin-right: auto; min-width: 0; white-space: nowrap; }
+.dirty-dot { margin-right: 5px; color: var(--danger); }
+.stats, .enc, .newline, .readonly { white-space: nowrap; }
+.enc, .newline { padding-left: 12px; border-left: 1px solid var(--border); }
+.findbar { flex: none; justify-content: flex-end; gap: 5px; padding: 5px 12px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 13px; }
+.findbar input { width: 240px; min-width: 0; padding: 6px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+.find-count { min-width: 44px; text-align: center; color: var(--muted); font-size: 12px; }
+.main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: minmax(0,1fr); overflow: hidden; }
+.mode-split { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; }
+.editor, .preview, .outline { min-width: 0; height: 100%; overscroll-behavior: contain; }
+.editor { overflow: hidden; }
+.mode-split .editor { border-right: 1px solid var(--border); }
+.mode-edit .preview, .mode-preview .editor { display: none; }
+.preview { overflow: auto; padding: 23px 28px 36px; font-size: 16px; line-height: 1.75; overflow-wrap: anywhere; }
+.mode-preview .preview { padding-inline: max(28px, (100% - 760px) / 2); }
+.outline { width: 220px; border-left: 1px solid var(--border); overflow: auto; padding: 20px 12px; font-size: 14px; background: var(--paper); }
+.outline-title, .outline-empty { font-size: 12px; padding: 4px 10px 12px; color: var(--muted); }
+.outline-item { display: flex; align-items: center; min-height: 36px; cursor: pointer; color: var(--muted); border-left: 2px solid var(--border); }
+.outline-link { flex: 1; text-align: left; padding: 6px 5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.outline-item.lv1 { font-weight: 600; color: var(--fg); }
+.outline-item.active { background: var(--accent); color: var(--accent-border); border-color: currentColor; font-weight: 600; }
+.outline-arrow { padding: 4px; color: var(--muted); }
+.outline-arrow.collapsed { transform: rotate(-90deg); }
+
+@media (max-width: 1000px) {
+  .toolbar .wide { display: none; }
+  .toolbar .compact { display: flex; }
+  .toolbar button { padding-inline: 7px; gap: 5px; }
+  .toolbar .recent-trigger { padding-inline: 2px; }
+}
+@media (min-width: 641px) and (max-width: 790px) {
+  .file-actions button:not(.recent-trigger) svg, .view-actions button:not(.overflow-btn) svg { display: none; }
+  .seg button { padding-inline: 5px; }
+}
+@media (pointer: coarse), (max-width: 640px) {
+  .toolbar button, .findbar button, .findbar input, .modal-actions button, .save-error button, .update-tip-close, .outline-item button {
+    min-height: 48px;
+    min-width: 48px;
   }
-  .overflow-menu button { border: none; background: transparent; text-align: left; padding: 10px 12px; border-radius: 4px; }
-  .overflow-menu button.active { background: var(--accent); }
-  /* D4: the 分屏 button never renders on a phone. */
-  .split-btn { display: none; }
-  /* Defect #4: the findbar's natural width (410dp) exceeds a 360dp viewport.
-     Reflow it into a full-width bar docked under the toolbar instead of the
-     floating right-anchored popover. */
-  .findbar { position: fixed; top: auto; left: 0; right: 0; bottom: 0; width: 100%; border-radius: 0; border-left: none; border-right: none; border-bottom: none; }
-  .findbar input { flex: 1 1 auto; width: auto; min-width: 0; }
-  /* Defect #9: 20px 28px padding wastes 56dp of 360dp horizontally. */
-  .preview { padding: 12px 14px; }
-  /* Defect #5: wide tables must be horizontally reachable. The preview pane
-     itself scrolls (overflow:auto), but a table wider than the pane must not
-     stretch the pane's layout: wrap-level scroll containment on the table. */
-  .preview table { display: block; overflow-x: auto; max-width: 100%; }
-  /* Defect #6: modals must fit the viewport. */
-  .modal { width: calc(100vw - 24px); max-width: 380px; max-height: calc(100vh - 48px); overflow: auto; }
+  .toolbar .recent-trigger { margin-right: 0; }
+  .preview pre .copy-btn { opacity: 1; min-height: 48px; min-width: 48px; }
+  .preview pre > code { display: block; padding-top: 44px; }
+  .outline-link { padding-block: 12px; }
+}
+@media (max-width: 640px) {
+  .statusline {
+    order: -1;
+    min-height: 32px;
+    padding: 0 14px;
+    gap: 10px;
+    border: none;
+    background: var(--bg);
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+  .path { font-size: 13px; font-weight: 600; flex: 1 1 84px; color: var(--fg); }
+  .enc { border: none; padding: 0; font-size: 11px; }
+  .status { order: 0; max-width: 100%; min-width: 54px; justify-content: end; }
+  .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; padding: 0 7px 3px; min-height: 52px; }
+  .file-actions, .view-actions, .seg { display: contents; }
+  .overflow-btn::before { display: none; }
+  .toolbar :is(.file-actions,.seg,.view-actions) button {
+    flex: 1 1 48px;
+    max-width: 17%;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    line-height: 1.3;
+    padding: 4px 0;
+    border-radius: 9px;
+  }
+  .seg { color: var(--fg); }
+  .toolbar button svg { width: 20px; height: 20px; }
+  .overflow-menu { font-size: 14px; }
+  .overflow-menu.recents { width: calc(100vw - 16px); }
+  .findbar { order: 2; width: 100%; padding: 4px 7px; border-top: 1px solid var(--border); border-bottom: 0; }
+  .findbar input { flex: 1; width: 0; font-size: 16px; }
+  .main .preview { padding: 20px 14px 30px; }
+  .outline-mask { position: fixed; inset: 0; background: #101d3659; z-index: 80; }
+  .outline-drawer { position: fixed; inset: 0 0 0 auto; z-index: 90; width: min(280px, 80vw); box-shadow: -4px 0 16px #101d3626; }
+  .modal-mask .modal { width: calc(100vw - 24px); max-width: 380px; max-height: calc(100vh - 32px); overflow: auto; }
   .modal-actions { flex-wrap: wrap; }
   .modal-actions button { flex: 1 1 auto; }
-  /* D3: the outline becomes a right-side overlay drawer with a scrim; it no
-     longer participates in the flex row, so the content column keeps its
-     full width. */
-  .outline-mask { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 80; }
-  .outline-drawer {
-    position: fixed; top: 0; right: 0; bottom: 0; z-index: 90;
-    width: min(280px, 80vw); flex: none;
-    box-shadow: -4px 0 16px rgba(0,0,0,.2);
-  }
 }
-
-/* Touch accessibility (defects #6/#7 + plan acceptance): on coarse-pointer
-   devices the modal buttons reach the 48dp minimum and the code copy button
-   is always visible (there is no hover on touch). Extends — never replaces —
-   the existing coarse block above. */
-@media (pointer: coarse) {
-  .modal-actions button { min-height: 48px; }
-  /* Specificity (0,2,1) so this beats the later base rule `.preview .copy-btn
-     { opacity: 0 }` (0,2,0) regardless of source order — a tie would otherwise
-     be won by the base rule, since it appears AFTER this block. The button is
-     injected as a child of <pre> (injectCopyButtons), so `pre` is valid. */
-  .preview pre .copy-btn { opacity: 1; }
-  .overflow-menu button { min-height: 48px; }
+.preview h1, .preview h2, .preview h3 { line-height: 1.45; margin: 22px 0 8px; }
+.preview h1 { font-size: 28px; letter-spacing: .02em; margin-bottom: 12px; }
+.preview h2 { font-size: 20px; }
+.preview h3 { font-size: 18px; }
+.preview p { margin: 0 0 12px; }
+.preview > :first-child { margin-top: 0; }
+.preview a { color: var(--accent-border); text-underline-offset: 3px; }
+.preview .katex-display { overflow-x: auto; padding-block: 3px; }
+.preview blockquote { border-left: 3px solid var(--rule); margin: 16px 0; padding: 10px 14px; color: var(--ok); background: var(--tint); font-size: 15px; }
+.preview blockquote > :last-child { margin-bottom: 0; }
+.table-scroll { overflow-x: auto; margin: 12px 0; }
+.preview table { width: 100%; border-spacing: 0; border-collapse: collapse; text-align: left; font-size: 14px; }
+.preview th, .preview td { border-bottom: 1px solid var(--border); padding: 6px 12px; overflow-wrap: normal; }
+.preview th { background: var(--panel); }
+@media (max-width: 640px) {
+  .preview h1 { font-size: 25px; }
+  .preview h2 { font-size: 19px; }
+  .preview th, .preview td { font-size: 13px; padding: 6px 8px; }
 }
-.preview h1, .preview h2, .preview h3 { line-height: 1.3; }
 .preview img { max-width: 100%; height: auto; }
 .preview pre { background: var(--code-bg); padding: 12px; overflow: auto; border-radius: 4px; }
 .preview pre { position: relative; }
@@ -1995,9 +2121,6 @@ html { -webkit-text-size-adjust: 100%; }
 .preview .md-mermaid { background: var(--code-bg); padding: 12px; border-radius: 4px; overflow-x: auto; text-align: center; }
 .preview .md-mermaid svg { max-width: 100%; height: auto; }
 .preview code { font-family: "Cascadia Code", Consolas, monospace; font-size: 13px; }
-.preview table { border-collapse: collapse; }
-.preview th, .preview td { border: 1px solid var(--border); padding: 6px 10px; }
-.preview blockquote { border-left: 4px solid var(--border); margin: 0; padding-left: 14px; color: var(--muted); }
 /* GitHub-style callouts ([!NOTE] etc.). markdown.ts strips the marker line and
    tags the blockquote with .md-callout--<kind>; the label row is CSS-only. */
 .preview .md-callout {
@@ -2039,7 +2162,9 @@ html { -webkit-text-size-adjust: 100%; }
 .modal-title { font-weight: 600; font-size: 15px; margin-bottom: 8px; }
 .modal-body { font-size: 13px; color: var(--muted); margin-bottom: 16px; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
-.modal-actions button { padding: 5px 14px; cursor: pointer; background: var(--input-bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; }
+.modal-actions button { padding: 7px 14px; font-size: 13px; cursor: pointer; background: var(--input-bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; }
+.modal-actions button:first-child { background: var(--accent); color: var(--accent-border); font-weight: 600; }
+.modal-body { overflow-wrap: anywhere; }
 /* Image lightbox (todo 6): above findbar (60) and modals (100). */
 .img-lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.75); display: flex; align-items: center; justify-content: center; z-index: 1000; cursor: zoom-out; }
 .img-lightbox-img { max-width: 92vw; max-height: 92vh; border-radius: 4px; box-shadow: 0 8px 40px rgba(0,0,0,.5); cursor: default; }

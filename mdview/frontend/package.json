@@ -33,6 +33,7 @@
   "devDependencies": {
     "@babel/types": "^7.26.0",
     "@vitejs/plugin-vue": "^6.0.0",
+    "playwright-core": "^1.58.2",
     "tsx": "^4.23.12",
     "typescript": "^5.6.3",
     "vite": "^7.0.0",

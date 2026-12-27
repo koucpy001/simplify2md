@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -404,6 +405,19 @@ func (a *App) LoadImageForSrc(src, mdPath, imageRoot string) (ImageData, error) 
 // (if absolute) or the md file's directory, like Typora/soloMD.
 func resolveImagePath(src, mdPath, imageRoot string) string {
 	src = strings.ReplaceAll(src, "\\", "/")
+	// Markdown emits URL-escaped names. Decode each name once, preserving
+	// literal '+' and keeping escaped separators out of the path structure.
+	if strings.Contains(src, "%") {
+		parts := strings.Split(src, "/")
+		for i, part := range parts {
+			name, err := url.PathUnescape(part)
+			if err != nil || name == ".." || name == "." || strings.ContainsAny(name, "/\\:\x00") {
+				continue
+			}
+			parts[i] = name
+		}
+		src = strings.Join(parts, "/")
+	}
 	abs := strings.HasPrefix(src, "/") || hasDriveLetter(src)
 	if !abs {
 		base := ""
@@ -449,7 +463,8 @@ func mimeByExt(ext string) string {
 
 // ---- encoding detection / conversion ----
 
-// detectEncoding: valid UTF-8 wins; otherwise let chardet pick between
+// Keep valid UTF-8 and NUL-containing binary data out of charset guessing.
+// For other inputs let chardet pick between
 // GB18030 (covers GBK/GB2312) and Big5. When chardet can't identify a CJK
 // charset, fall back to a GB18030 sanity probe: GB18030 decodes nearly every
 // byte sequence cleanly, so the probe is only trusted for text-like input —
@@ -457,7 +472,7 @@ func mimeByExt(ext string) string {
 // binary and Western text fall back to UTF-8 instead of being mis-detected
 // (and later re-encoded) as GB18030.
 func detectEncoding(b []byte) string {
-	if utf8.Valid(b) {
+	if utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
 		return "utf-8"
 	}
 	if res, err := chardet.NewTextDetector().DetectBest(b); err == nil {
@@ -468,19 +483,15 @@ func detectEncoding(b []byte) string {
 			return "big5"
 		}
 	}
-	if bytes.IndexByte(b, 0) == -1 {
-		if dec, err := simplifiedchinese.GB18030.NewDecoder().Bytes(b); err == nil &&
-			!strings.ContainsRune(string(dec), '\uFFFD') && containsCJK(string(dec)) {
-			return "gb18030"
-		}
+	if dec, err := simplifiedchinese.GB18030.NewDecoder().Bytes(b); err == nil &&
+		!strings.ContainsRune(string(dec), '\uFFFD') && containsCJK(string(dec)) {
+		return "gb18030"
 	}
 	// Symmetric Big5 fallback: when chardet misses a Big5 file it would
 	// otherwise be decoded as UTF-8 and permanently corrupted on save.
-	if bytes.IndexByte(b, 0) == -1 {
-		if dec, err := traditionalchinese.Big5.NewDecoder().Bytes(b); err == nil &&
-			!strings.ContainsRune(string(dec), '\uFFFD') && containsCJK(string(dec)) {
-			return "big5"
-		}
+	if dec, err := traditionalchinese.Big5.NewDecoder().Bytes(b); err == nil &&
+		!strings.ContainsRune(string(dec), '\uFFFD') && containsCJK(string(dec)) {
+		return "big5"
 	}
 	return "utf-8"
 }

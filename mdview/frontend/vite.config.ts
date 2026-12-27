@@ -30,6 +30,10 @@ function trimKatexFonts() {
 // https://vitejs.dev/config/
 export default defineConfig(({mode}) => ({
   plugins: [vue(), trimKatexFonts()],
+  build: {
+    // Small fonts such as Size3 must remain same-origin files under the app CSP.
+    assetsInlineLimit: path => /KaTeX_[\w-]+\.woff2$/i.test(path) ? false : undefined,
+  },
   resolve: {
     // The platform seam: --mode android bundles the native WebView bridge
     // (which defines __bridgeCall, asserted by android-ci.yml), every other

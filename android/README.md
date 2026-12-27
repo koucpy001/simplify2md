@@ -50,9 +50,9 @@ android/
 6. `ACTION_SEND` 纯文本经**事件** `mdview:open-text` 交付（payload 为文本），`App.vue`
    以 `filePath=''`、`currentName=''`、`readonly=false` 载入并标记 dirty，且**必须走与
    `open-path` 相同的 `requestSwitch` 脏文档守卫**——绝不直接覆盖未保存内容。
-7. 返回键守卫（`BackKeyGuard`）：有未保存改动 → `mdview:confirm-exit` 走前端既有守卫；
-   干净 → `finish()`。API 33+ 经 `OnBackInvokedCallback`（默认优先级，预测性返回不会绕过
-   守卫自动退出），API <33 走 `onBackPressed` 兜底。
+7. 返回键先派发可取消的页面事件 `mdview:back`，一次关闭一个弹窗、抽屉、菜单或查找栏。
+   页面未消费时才进入 `BackKeyGuard`。有未保存改动时通过 `mdview:confirm-exit` 弹出确认框，
+   否则调用 `finish()`。API 33+ 通过 `OnBackInvokedCallback` 处理，低版本使用 `onBackPressed`。
 
 Intent 解析为纯 JVM 逻辑（`binding/IntentRouter.kt` + `IntentRouterTest` 逐格覆盖交付矩阵；
 `binding/StartupTextBuffer.kt`、`binding/BackKeyGuard.kt` 各有 JVM 单测），`MainActivity`
@@ -107,16 +107,13 @@ Intent 解析为纯 JVM 逻辑（`binding/IntentRouter.kt` + `IntentRouterTest` 
 `mdview:open-text`（分享纯文本 → 未命名文档）的处理器同样在 `bridge-events.ts` 注册（todo 17），
 其 `requestSwitch` 守卫语义与 Kotlin 路由由 todo 18 补齐；`BridgeEvents.REGISTERED` 刻意不含它。
 
-## IME 与边到边（todo 17，单一机制）
+## IME 与边到边
 
-target 36 下 `adjustResize` 已失效，本工程**只用一种机制**，三者缺一不可且互斥：
+每个系统版本只调整一次可用高度。查找栏放在 WebView 可用区域底部。
 
-1. `WindowCompat.setDecorFitsSystemWindows(window, false)`（`MainActivity.onCreate`）；
-2. 根布局 `ViewCompat.setOnApplyWindowInsetsListener` 同时消费 `systemBars()` 的 top+bottom 与
-   `ime()` 的 bottom：top 作为 WebView 容器 paddingTop（工具栏是页面首个元素，否则被状态栏/刘海
-   遮挡），bottom 取 `max(systemBars.bottom, ime.bottom)` 作为容器 paddingBottom；inset 整体
-   `CONSUMED`；键盘高度经 `mdview:ime` 报告（API <30 无 `ime()` inset，报告 0，键盘直接遮挡属已知限制）；
-3. Manifest `windowSoftInputMode="adjustNothing"`；viewport meta **不含** `interactive-widget`。
+- API 30 及以上使用 `adjustNothing` 和 `WindowCompat.setDecorFitsSystemWindows(window, false)`。
+  根布局避开系统栏和屏幕缺口，底部留白取安全区与键盘高度的较大值，通过 `mdview:ime` 报告键盘高度。
+- API 24 至 29 使用系统 `adjustResize`，由系统缩小窗口，跳过手动处理边距。
 
 前端把高度写入 `--mdview-ime-height` CSS 变量（`imeInsetPx` 纯函数：0/负/NaN/缺失 → `0px`，
 超大值钳制到 10000px），并在非 composing 期触发 `scrollIntoView` 兜底；`cm-editor.ts` 的
@@ -170,6 +167,8 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew \
 
 ```bash
 npm run build                  # 含 vue-tsc 类型检查
+# Windows 使用 Edge，其他环境需先运行 npx playwright-core install chromium
+node --test test-editor-ui.mjs test-built-paper.mjs
 npx tsx test-mobile-ui.ts      # 期望 "MOBILE UI OK: 11/11 cases hold."
 npx tsx test-bridge-parity.ts  # 两平台 @bridge 导出集合严格相等（20 个运行时符号）
 # 其余 10 个脚本同样逐个运行、逐个 exit 0：
@@ -177,33 +176,34 @@ npx tsx test-bridge-parity.ts  # 两平台 @bridge 导出集合严格相等（20
 # test-bridge-events / test-ime-helper / test-open-text / test-rel-link / test-web-env
 ```
 
+`test-built-paper.mjs` 在浏览器中验证当前 `dist` 的字体、图片和保存重开，原生文件接口由测试模拟。要单独复测 Android 版本，先在前端目录执行 `npm run build -- --mode android`，再执行 `node --test test-built-paper.mjs`。
+
 Android（`android/`）：门禁即上节「构建与测试」给出的命令（`:app:testDebugUnitTest :app:lintDebug :app:assembleDebug`）；
 有签名材料时把 `:app:assembleDebug` 换成 `:app:assembleRelease`（材料缺失 + `-PrequireSigning=true` 必须 FAIL，属设计门禁）。
-期望：Kotlin 单测 0 失败（基线规模 342 个 `@Test`）、lint 0 error（8 个 warning 为在册基线，不应新增）、产出对应 APK。
+要求 Kotlin 单测全部通过，lint 无错误并产出对应 APK。本轮执行 347 项单测，lint 报告 9 条警告，较原基线多 1 条，详见[优化方案](../docs/optimization-plan.md)。
 
 ### 手机端断言（360×800）
 
 | 断言 | 期望值 |
 |---|---|
-| 默认视图 | **预览**（不是分屏）；正文可用宽度 ≥ **300dp**（移动内边距 `12px 14px` 下实测 **332dp**） |
-| 工具栏 | **单行**，高约 **80dp**（按钮行 48 + gap 5 + 信息行 18 + padding 8）；六项控件 `打开 / 保存 / 查找 / 编辑 / 预览 / ⋯` 全部在屏内 |
+| 默认视图 | **预览**，正文左右各留 14dp，净宽 **332dp** |
+| 顶部区域 | 默认字号下信息行 32dp、操作行 52dp，合计 **84dp**，系统安全区另计。六项控件为打开、保存、查找、编辑、预览、更多 |
 | 大纲 | **覆盖式抽屉**（遮罩存在、正文宽度不变，抽屉宽 280dp）；竖↔横旋转后无残留；横屏按桌面方式停靠 **220dp** |
-| 状态行最坏情形 | `.status` ≥ **72dp**（长编码 / 长文件名 / 长字数 / 长状态串下由 `.stats` 省略号让位），状态行整体无溢出 |
+| 状态行 | 长文件名保留扩展名，统计放在更多菜单。长消息允许换行，保存失败持续显示原因和重试、另存为按钮 |
 | 触摸目标 | 全部按钮 ≥ **48×48dp** |
 | 页面溢出 | `documentElement.scrollWidth === innerWidth` 且工具栏 `scrollWidth === clientWidth` |
 
-> 注意：出现最近文件后，工具栏会多出最近文件 `<select>` 自己的 48dp 行（工具栏 133dp / 3 行）；
-> 上表的 80dp 单行断言针对无最近记录的新装状态，不因该行而失败。
+> 无最近记录时点“打开”直接选择文件。有记录时弹出面板，首项为“从设备选择”，其后列出历史和清空入口。两种状态的顶部高度相同。
 
 ### 手机端 GUI 复测清单（8 条）
 
 | # | 步骤 → 期望 |
 |---|---|
 | 1 | 全新安装或清数据后首次启动 → 默认进入 **预览**（不是分屏），正文可用宽度 ≥ 300dp |
-| 2 | 工具栏为 **单行**（约 80dp），六项控件 `打开 / 保存 / 查找 / 编辑 / 预览 / ⋯` 全部在屏内可点 |
-| 3 | 点 `⋯` → 菜单**恰为** `另存为 / 大纲 / 暗色 / 检查更新`，逐项生效（暗色即刻切换；检查更新有可见结果） |
+| 2 | 最近记录为空和非空时均验证顶部 84dp，六项操作全部可点 |
+| 3 | 点“更多”查看统计，验证另存为、大纲、主题切换和检查更新。只读文档的“另存为”直接显示在工具栏 |
 | 4 | 打开 `大纲` → 正文宽度**不变**（覆盖式抽屉 + 遮罩，不挤压内容）；点条目跳转后抽屉自动关闭 |
-| 5 | 手机竖屏 ↔ 横屏往返旋转 → 无残留遮罩/抽屉；横屏下大纲按桌面方式停靠（220dp） |
+| 5 | 长文中段往返旋转，当前章节保持可见。宽度超过 640px 时大纲停靠（220px），回到竖屏后无残留遮罩或抽屉 |
 | 6 | 打开含宽表格的文档 → 表格**自身**横向滚动、不被裁剪；页面本身不出现横向溢出 |
 | 7 | 代码块的 `复制` 按钮在触屏上**常显**且可点（成功则提示"已复制"，被拒则"复制失败"） |
 | 8 | `查找` 栏停在屏幕底部、完整可点（"上一个 / 下一个 / 关闭"不被裁切） |
@@ -218,13 +218,13 @@ Android（`android/`）：门禁即上节「构建与测试」给出的命令（
 | 打开·保存·取消 | 打开 `.md` → 可编辑并保存；取消文件选择 → 当前文档不丢；桥 echo 返回正确 JSON |
 | 外部链接与事件 | 预览中点击文档里的外部链接 → 经**系统浏览器**打开（不白屏、不崩溃、不留在应用内）；打开文件与外部修改时，状态栏或日志能看到对应事件到达 |
 | 只读文档另存为 | 打开云盘/只读来源 → 保存弹"另存为"；**另存为成功后再次保存不再弹窗**；打开 `.md` 后杀进程重启，可从最近文件直接重开 |
-| 最近文件 | ⭐ 下拉列表显示**可读文件名**（如 `论文.md`）而非 `content://` 原文，且可重开；把已记录文档在外部删除后重开 → 条目自动移除且不崩溃 |
+| 最近文件 | ⭐ “打开”面板列出**可读文件名**（如 `论文.md`），可重开。已删除的文档再次打开时移除记录且不崩溃 |
 | 草稿恢复 | 编辑约 35s 后强杀 → 重启提示恢复且内容还原 |
 | 编码与换行 | GB18030 与 Big5 文档真机往返不乱码（JVM 通过不蕴含真机通过）；⭐ **字节保真文档**中键入非 Latin-1 字符（中文/emoji）→ 弹"另存为 UTF-8" → 确认后以 UTF-8 另存，且 dirty 保持到保存成功 |
 | 保存中崩溃恢复 | ⭐ 保存过程中强杀 → 重启出现**原生三选一恢复弹窗**，默认项与长度判定一致（实际长度 ≥ expectedLen 默认"保留当前内容"；< 则默认"用备份恢复"）；指纹不可得时**不得删除备份**（只提示）；journal 无法解析时备份保留、journal 改名 .corrupt 并提示（绝不删备份） |
 | 图片树授权 | 本地存储含 `images/` 子目录的文档 → 图片正常显示；从 `Download/` 打开 → 提示而非白图；云盘来源 → "不支持"占位而非空白 |
 | IME 与边到边 | 编辑态聚焦末行输入 → 光标行始终可见（留截图）；分屏同样成立；收起键盘无残留空白；工具栏不被状态栏/刘海遮挡 |
-| 返回键守卫 | 有未保存改动按返回 → 前端守卫弹窗；"不保存退出"后该文件的草稿不再提示 |
+| 返回键守卫 | 逐层关闭菜单、抽屉、查找栏，再对未保存改动弹窗。“不保存退出”后该文件的草稿不再提示 |
 | 文件关联与单实例 | 前台/后台从文件管理器连续打开两个不同 `.md` → 复用同一实例并加载；⭐ **在 ≥2 个不同文件管理器中确认应用出现在 `.md` 打开方式列表**；用 ACTION_EDIT（"编辑"）打开同样生效 |
 | 分享 | 从其他应用分享纯文本 → 以未命名文档载入（走脏文档守卫）；分享文件 → 按 open-path 路由 |
 | 外部变更前台刷新 | 外部修改当前文档后切回前台 → 无本地改动时内容刷新；有未保存改动时弹窗询问而非覆盖（Android 无实时检测，属如实降级） |
@@ -239,11 +239,11 @@ Android（`android/`）：门禁即上节「构建与测试」给出的命令（
 
 | 检查 | 期望值 |
 |---|---|
-| 工具栏 | **41dp / 单行 / 10 个按钮**，顺序：打开 保存 另存为 查找 编辑 分屏 预览 大纲 暗色 检查更新 |
-| `.statusline` | `display: contents`，不产生可见盒（0×0）；文件名 / 编码 / 字数 / 状态与按钮同一行渲染 |
+| 工具栏 | **46px 单行**，打开旁的箭头展开最近文件。视图切换居中，右侧为大纲、主题和更多，检查更新位于更多菜单 |
+| `.statusline` | 底部 **30px**，左侧显示状态和文件名，右侧显示统计、编码、换行。保存失败时可重试或另存为 |
 | 大纲（展开） | 停靠式展开（非抽屉、无遮罩），宽 **220px**，正文相应变窄 |
-| `.preview` 内边距 | `20px 28px` |
-| 分屏 | 编辑 / 预览双栏与滚动同步正常（**手机端隐藏分屏，桌面必须保留**） |
+| 预览 | 分屏内边距为 `23px 28px 36px`，单栏正文居中，最大宽度 760px |
+| 分屏 | 大纲展开时编辑和预览各 530px，滚动双向同步。窗口缩窄到 790px 及以下时收起大纲，仍可手动打开 |
 | 编辑与快捷键 | `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+F` / `F3` / `Esc` 行为与改动前一致 |
 
 ### 记录要求
@@ -441,7 +441,7 @@ lazySrc 匹配到新文档节点（串图 / 缓存污染）。
   无模拟器的 CI 只能用 JVM 单测覆盖三分支，端到端需真机（**DEVICE-DEFERRED**）。Android **无实时外部变更检测**（见上节）。
 - `[device]`（todo 11）：保存过程中强杀 → 重启出现原生三选一恢复弹窗，且默认项与长度判定一致。
   无模拟器无法执行（**DEVICE-DEFERRED**）。
-- `[device]`（todo 12）：最近文件下拉显示正确文件名（而非 `content://` 原文）且可重开；把已记录的文档在外部删除后再重开 →
+- `[device]`（todo 12）：打开面板显示正确文件名（而非 `content://` 原文）且可重开；把已记录的文档在外部删除后再重开 →
   该条目被自动移除且不崩溃。JVM 单测只覆盖模型/释放/命名，端到端 UI 需真机（**DEVICE-DEFERRED**）。
 - `[device]`（todo 13）：本地存储含 `images/` 子目录的文档经 (b) 正常显示；从 `Download/` 打开给出提示而非白图；
   云盘来源文档给出"不支持"占位而非空白。无模拟器无法执行（**DEVICE-DEFERRED**）。

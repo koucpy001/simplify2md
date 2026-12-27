@@ -25,7 +25,7 @@
 - **目录折叠与阅读进度**：大纲可折叠；预览模式可用阅读进度条
 - **自动保存草稿**：编辑内容节流自动保存，重启可恢复；主动放弃后清理草稿
 - **图片懒加载**：预览图片滚动入视口才加载，配合 64 项 / 256MB LRU 缓存
-- **清空最近记录**：最近文件下拉可一键清空
+- **最近文件**：Windows 点击“打开”旁的箭头，手机点“打开”即可重开文档或清空记录
 
 ## 下载安装
 
@@ -54,6 +54,13 @@ WebView2 运行时 Windows 10/11 自带；缺失时安装版会自动补装。
 同一份 Vue 前端跑在原生 Kotlin + WebView 外壳里，渲染/编辑管线与 Windows 版一致。
 系统要求：**Android 7.0（API 24）及以上**。
 平台细节见 [android/README.md](android/README.md)。
+
+<p align="center">
+  <img src="docs/screenshots/android-light.png" width="300" alt="Android 浅色阅读界面">
+  <img src="docs/screenshots/android-dark.png" width="300" alt="Android 暗色阅读界面">
+</p>
+
+手机默认进入预览。顶部保留文件名、编码和保存状态，“更多”菜单提供大纲、主题、统计和更新检查。打开只读文件时，保存按钮显示为“另存为”。有最近记录时，点“打开”后可从列表重开或选择“从设备选择”。
 
 ### 安装
 
@@ -112,16 +119,17 @@ wails build -nsis    # NSIS 安装包 → build/bin/simplify2md-amd64-installer.
 测试：
 
 ```bash
-go test ./...          # Go 单测：编码检测 / 换行保真 / 图片路径解析 / 原子保存
 cd frontend
 npm install
 npm run build          # 含 vue-tsc 类型检查
 npx tsx test-pipeline.ts   # 渲染管线测试（内置 testdata/fixture.md，开箱可跑）
+node --test test-editor-ui.mjs test-built-paper.mjs
+cd ..
+go test ./...          # Go 嵌入前端构建产物，需先生成 frontend/dist
 ```
 
-> 管线测试自带自包含夹具；若本地存在 `hybrid_auto/` 真实论文样本（不入库），
-> 会额外对它做一轮冒烟渲染。CI（GitHub Actions, windows-latest）自动运行
-> 上述全部检查。
+> Windows CI 使用 Edge 验证编辑器、图片加载和生产构建中的 KaTeX 字体。仓库自带图文用例。
+> 本地有 `hybrid_auto/` 中的 FMCW SAL 论文和配图时，额外检查 13 张图和 62 个公式。论文不入库。
 
 ## 技术栈
 
