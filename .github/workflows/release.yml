@@ -238,9 +238,13 @@ jobs:
       # --latest 仅用于正式版 tag；预发布必须 --prerelease（不得标记为 Latest）
       - name: Compute LATEST_FLAG
         id: flag
+        env:
+          DRAFT_TAG: ${{ vars.RELEASE_DRAFT_TAG }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ "$GITHUB_REF_NAME" == "$DRAFT_TAG" ]]; then
+            echo "value=--draft" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "value=--latest" >> "$GITHUB_OUTPUT"
           else
             echo "value=--prerelease" >> "$GITHUB_OUTPUT"
