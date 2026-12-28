@@ -1,7 +1,7 @@
 // Platform-neutral types for the `@bridge` shim.
 //
 // Both implementations (bridge.wails.ts for desktop, bridge.android.ts for the
-// native Android WebView shell) MUST expose the exact same 20 runtime symbols
+// native Android WebView shell) MUST expose the exact same 29 runtime symbols
 // and the exact same return shapes. Keeping the shared types here is what makes
 // that contract auditable: a divergence in a return shape is a type error in
 // the other shim, not a runtime surprise.
@@ -16,18 +16,41 @@ export interface ImageDataLike {
   b64?: string
   url?: string
   mime: string
+  /** Original file size in bytes when the host can determine it. */
+  size?: number | null
 }
 
-// Desktop `main.OpenResult` has path/content/encoding/newline; Android adds the
-// SAF-derived `name` (DISPLAY_NAME) and `readonly` (missing FLAG_SUPPORTS_WRITE).
-// Both are optional so the desktop shape remains a superset-compatible subset.
+// Desktop `main.OpenResult` has path/content/encoding/newline/sha256; Android
+// adds the SAF-derived `name` (DISPLAY_NAME) and `readonly` (missing
+// FLAG_SUPPORTS_WRITE). Optional fields keep the desktop shape subset-compatible.
 export interface OpenResultLike {
   path: string
   content: string
   encoding: string
   newline: string
+  sha256?: string
   readonly?: boolean
   name?: string
+}
+
+export interface FileStateLike {
+  exists: boolean
+  sha256: string
+  size: number
+}
+
+export interface BackupInfoLike {
+  id: string
+  createdAt: number
+  size: number
+}
+
+export interface BackupContentLike {
+  id: string
+  createdAt: number
+  content: string
+  encoding: string
+  newline: string
 }
 
 // The Go binding returns a bare `[]string` of paths; Android stores document

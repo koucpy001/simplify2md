@@ -27,7 +27,7 @@ export const READING_LIMITS = {
 } as const
 
 export const READING_FONTS: { id: ReadingFont; label: string; stack: string }[] = [
-  { id: 'system', label: '系统默认', stack: '"Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif' },
+  { id: 'system', label: '系统默认', stack: '"Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif' },
   { id: 'serif', label: '宋体', stack: '"Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", SimSun, serif' },
   { id: 'kai', label: '楷体', stack: '"Kaiti SC", KaiTi, STKaiti, "Noto Serif CJK SC", serif' },
 ]

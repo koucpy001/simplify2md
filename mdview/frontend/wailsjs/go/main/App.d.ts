@@ -10,11 +10,19 @@ export function ClearRecents():Promise<void>;
 
 export function ConfirmExit():Promise<void>;
 
+export function CreateBackup(arg1:string):Promise<void>;
+
+export function GetFileState(arg1:string):Promise<main.FileState>;
+
 export function GetRecents():Promise<Array<string>>;
 
 export function GetStartupFile():Promise<string>;
 
+export function ListBackups(arg1:string):Promise<Array<main.BackupInfo>>;
+
 export function ListDrafts():Promise<Array<main.DraftInfo>>;
+
+export function LoadBackup(arg1:string,arg2:string):Promise<main.BackupContent>;
 
 export function LoadDraft(arg1:string):Promise<string>;
 
@@ -28,11 +36,23 @@ export function ReadFileAt(arg1:string):Promise<main.OpenResult>;
 
 export function RemoveRecent(arg1:string):Promise<void>;
 
+export function RevealImage(arg1:string,arg2:string,arg3:string):Promise<void>;
+
 export function SaveDraft(arg1:string,arg2:string):Promise<void>;
 
 export function SaveFile(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
+export function SaveHtmlExport(arg1:string,arg2:string,arg3:string):Promise<string>;
+
+export function SaveImageAs(arg1:string,arg2:string,arg3:string,arg4:string):Promise<string>;
+
+export function SavePdfExport(arg1:string,arg2:string,arg3:string):Promise<string>;
+
+export function SaveZipExport(arg1:string,arg2:string,arg3:string):Promise<string>;
+
 export function SetDirty(arg1:boolean):Promise<void>;
+
+export function SetImmersive(arg1:boolean,arg2:boolean):Promise<void>;
 
 export function SetStartupArgs(arg1:Array<string>):Promise<void>;
 

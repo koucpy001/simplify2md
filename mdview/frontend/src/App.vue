@@ -1,9 +1,10 @@
 <script lang="ts" setup>
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import { renderMarkdownDocument, extractImageRoot, extractOutline, type RenderedMarkdown } from './lib/markdown'
 import { resolveRelativeMdLink } from './lib/rel-link'
 import { probeDomEnvironment } from './lib/web-env'
 import type { OutlineItem } from './lib/markdown'
+import markdownWorkerUrl from 'virtual:markdown-worker-url'
 import {
   OpenFile,
   SaveFile,
@@ -22,20 +23,62 @@ import {
   ListDrafts,
   ClearDraft,
   ClearRecents,
+  GetFileState,
+  CreateBackup,
+  ListBackups,
+  LoadBackup,
+  SetImmersive,
+  SaveImageAs,
+  RevealImage,
+  SaveHtmlExport,
+  SavePdfExport,
+  SaveZipExport,
   EventsOn,
   notifyBridgeReady,
   BrowserOpenURL,
   type ImageDataLike,
   type OpenResultLike,
   type RecentEntryLike,
+  type FileStateLike,
+  type BackupInfoLike,
+  type BackupContentLike,
 } from '@bridge'
 import ToolbarIcon from './ToolbarIcon.vue'
+import MathViewer from './components/MathViewer.vue'
+import ImageViewer from './components/ImageViewer.vue'
+import type { ExportImageFailure } from './lib/export-doc'
+// Export UI and pagination/policy code load on demand so startup and long-doc
+// editing keep the v0.4.0 P1 bundle/profile.
+const PdfExportDialog = defineAsyncComponent(() => import('./components/PdfExportDialog.vue'))
+type ExportDocModule = typeof import('./lib/export-doc')
+let exportDocModule: ExportDocModule | null = null
+async function loadExportDoc(): Promise<ExportDocModule> {
+  if (!exportDocModule) exportDocModule = await import('./lib/export-doc')
+  return exportDocModule
+}
 import { EditorView } from '@codemirror/view'
-import { createMarkdownState, setEditorHighlight } from './lib/cm-editor'
+import {
+  createMarkdownState,
+  setEditorHighlight,
+  setEditorSearchMarks,
+  clearEditorSearchMarks,
+} from './lib/cm-editor'
 import { LruCache } from './lib/lru'
 import { remedyForToken, saveAsUtf8 } from './lib/encoding-token'
 import { classifyImageFailure, imageStatusHint } from './lib/image-token'
 import { saveAction } from './lib/save-policy'
+import {
+  AUTO_BACKUP_STORAGE_KEY,
+  BACKUP_RETENTION,
+  detectFileConflict,
+  describeReadError,
+  describeSaveError,
+  draftPreview,
+  formatFileSize,
+  parseAutoBackup,
+  serializeAutoBackup,
+  type FileConflictKind,
+} from './lib/file-safety'
 import { baseName, selectDisplayName } from './lib/paths'
 import { decideDraftTarget, draftFilePath } from './lib/draft-binding'
 import {
@@ -76,15 +119,43 @@ import {
   type ReadingPositionMap,
 } from './lib/reading-position'
 import {
-  clampLightboxState,
-  clampLightboxZoom,
-  originalLightboxZoom,
-  panLightboxBy,
-  toggleLightboxZoom,
-  wheelZoomFactor,
-  zoomLightboxAt,
-  type LightboxState,
-} from './lib/lightbox'
+  IMMERSIVE_PREFS_STORAGE_KEY,
+  computeReadingMetrics,
+  currentChapterName,
+  formatReadingPercent,
+  parseImmersivePrefs,
+  serializeImmersivePrefs,
+  type ImmersivePrefs,
+} from './lib/reading-progress'
+import { decodeMathSource, locateMathSource } from './lib/math-viewer'
+import {
+  imageSaveName,
+  isLocalImageSrc,
+  nextGalleryIndex,
+  type GalleryItem,
+} from './lib/image-viewer'
+import {
+  MAX_SEARCH_MATCHES,
+  expandReplacement,
+  findMatchesInText,
+  replacementEdits,
+  replaceAllowed,
+  replaceBlockedReason,
+  searchScope,
+  type SearchOptions,
+  type TextMatch,
+} from './lib/search'
+import { searchTextsAsync } from './lib/search-async'
+import {
+  applyPreviewHighlights,
+  clearPreviewHighlights,
+  collectPreviewBlocks,
+  findPreviewMatches,
+  mapBlockMatchResults,
+  markPreviewCurrent,
+  scrollPreviewMatchTarget,
+  type PreviewSearchOutcome,
+} from './lib/preview-search'
 
 const source = ref('')
 const filePath = ref('')
@@ -109,6 +180,9 @@ const imageInFlight = new Map<string, Promise<void>>()
 // v0.3.1: why a cached-failed image failed (keyed like imageCache) so the
 // in-place placeholder can show missing / permission / unsupported + retry.
 const imageFailures = new Map<string, string>()
+// P1-03: byte size reported by LoadImageForSrc for the current document keyed
+// like imageCache, so the viewer can show it when available without re-reading.
+const imageSizes = new Map<string, number>()
 // Per-document generation for relative-image resolution (plan todo 13, D5):
 // applyLoaded bumps it on every document switch, so a late result from the
 // previous document is discarded instead of being matched by lazy id + lazySrc
@@ -118,14 +192,12 @@ let renderTimer: ReturnType<typeof setTimeout> | null = null
 let loadingFile = false
 // Pure edit mode defers the invisible preview render (v0.3.1 long-doc perf).
 let previewStale = false
-// Incremental preview DOM cache (v0.3.1): block signatures without
-// data-source-line, so an edit only replaces the changed top-level blocks and
-// keeps layout/image/copy-button state for every untouched block.
-let previewBlockSigs: string[] = []
-let previewBlockLines: number[] = []
+// Preserve untouched DOM nodes and their image/copy-button state across edits.
+let previewBlocks: string[] = []
 let pendingPreviewFullReplace = true
 // Background markdown parse (v0.3.1): edits parse off the main thread while
-// the 200ms debounce runs; stale epochs/versions are discarded before applying.
+// the preview debounce runs; stale epochs/versions are discarded before applying.
+const previewDelayMs = 120
 let renderWorker: Worker | null = null
 let workerBusy = false
 let workerSeq = 0
@@ -141,6 +213,18 @@ const switchConfirmVisible = ref(false)
 const saveAsUtf8ConfirmVisible = ref(false)
 const pendingSwitchAction = ref<(() => void) | null>(null)
 const stats = ref({ words: 0, chars: 0 })
+// P0-02/P0-03: save-conflict prompt, content-hash baseline, backup history.
+const conflictVisible = ref(false)
+const conflictInfo = ref<{ kind: FileConflictKind; message: string; path: string } | null>(null)
+const autoBackup = ref(parseAutoBackup(localStorage.getItem(AUTO_BACKUP_STORAGE_KEY)))
+const backupSettingsVisible = ref(false)
+const backupList = ref<BackupInfoLike[]>([])
+const backupListLoading = ref(false)
+const backupSettingsError = ref('')
+const restoringBackupId = ref('')
+// Raw on-disk SHA-256 captured on open / refreshed after save. Empty means
+// unknown (e.g. an older/mock host); deletion is still detectable.
+let baselineSha = ''
 
 // ---- update check (todo 4) ----
 const updateTipVisible = ref(false)
@@ -209,20 +293,350 @@ function dismissUpdateTip() {
   updateTipVisible.value = false
 }
 
-// ---- draft recovery (todo 10) ----
-// Only the LATEST draft is prompted (older drafts stay on disk, unpruned).
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+// ---- offline HTML / PDF export (v0.4.0 P1-05/P1-06) ----
+interface ExportSnapshot {
+  source: string
+  path: string
+  imageRoot: string
+  name: string
+  generation: number
+}
+
+function captureExportSnapshot(): ExportSnapshot {
+  return {
+    source: source.value,
+    path: filePath.value,
+    imageRoot: extractImageRoot(source.value) || '',
+    name: displayPath.value || currentName.value || '未命名文档',
+    generation: imageGeneration,
+  }
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
+  let bin = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(bin)
+}
+
+function isAndroidMediaUrl(url: string): boolean {
+  return /^https:\/\/appassets\.androidplatform\.net\/media\//i.test(url)
+}
+
+function verifyDataImage(dataUrl: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    let settled = false
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(ok)
+    }
+    const timer = setTimeout(() => finish(false), 15000)
+    img.onload = () => finish(true)
+    img.onerror = () => finish(false)
+    img.src = dataUrl
+  })
+}
+
+function askContinueExport(failures: ExportImageFailure[]): Promise<boolean> {
+  exportFailures.value = failures
+  exportFailuresVisible.value = true
+  return new Promise<boolean>((resolve) => {
+    exportFailureResolver = resolve
+  })
+}
+
+function resolveExportFailures(cont: boolean) {
+  const resolve = exportFailureResolver
+  if (!resolve) return
+  exportFailureResolver = null
+  exportFailuresVisible.value = false
+  resolve(cont)
+}
+
+async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string, Uint8Array>): Promise<{ title: string; root: HTMLElement } | null> {
+  const doc = await loadExportDoc()
+  const rendered = renderMarkdownDocument(snap.source)
+  const rawHtml = 'html' in rendered ? rendered.html : rendered.blocks.join('')
+  const root = document.createElement('div')
+  root.innerHTML = doc.sanitizeExportHtml(rawHtml)
+  doc.cleanupExportRoot(root)
+
+  const bySrc = new Map<string, HTMLImageElement[]>()
+  for (const img of Array.from(root.querySelectorAll<HTMLImageElement>('img'))) {
+    const src = img.getAttribute('src') || ''
+    if (!src) {
+      img.remove()
+      continue
+    }
+    const list = bySrc.get(src)
+    if (list) list.push(img)
+    else bySrc.set(src, [img])
+  }
+
+  const zip = zipImages ? await import('./lib/document-zip') : null
+  const failures: ExportImageFailure[] = []
+  const success = new Map<string, string>()
+  const fail = (src: string, kind: string, reason: string) => {
+    const count = bySrc.get(src)?.length || 1
+    failures.push({ src, kind, reason, count })
+  }
+  for (const src of bySrc.keys()) {
+    if (zip && /^data:image\//i.test(src)) continue // already embedded in Markdown
+    const entry = zip?.zipImagePath(src, snap.imageRoot)
+    if (entry && zipImages?.has(entry)) continue
+    if (snap.generation !== imageGeneration) {
+      status.value = '文档已切换，已取消导出'
+      return null
+    }
+    if (/^data:/i.test(src)) {
+      if (!/^data:image\//i.test(src)) {
+        fail(src, 'unsupported', '不支持的图片格式')
+        continue
+      }
+      if (await verifyDataImage(src)) success.set(src, src)
+      else fail(src, 'decode', '图片无法解码')
+      continue
+    }
+    if (/^https?:/i.test(src)) {
+      fail(src, 'remote', '远程图片（离线导出不下载）')
+      continue
+    }
+    if (/^blob:/i.test(src)) {
+      fail(src, 'other', '临时图片无法导出')
+      continue
+    }
+    try {
+      const res: ImageDataLike = await LoadImageForSrc(src, snap.path, snap.imageRoot)
+      if (snap.generation !== imageGeneration) {
+        status.value = '文档已切换，已取消导出'
+        return null
+      }
+      let dataUrl = ''
+      if (res?.b64) {
+        const mime = res.mime && /^image\//i.test(res.mime) ? res.mime : 'application/octet-stream'
+        dataUrl = `data:${mime};base64,${res.b64}`
+      } else if (res?.url && /^data:image\//i.test(res.url)) {
+        dataUrl = res.url
+      } else if (res?.url && isAndroidMediaUrl(res.url)) {
+        // Android streams images through a temporary /media/<token> URL; fetch
+        // it once through the existing authorization and inline the real bytes.
+        const resp = await fetch(res.url)
+        if (!resp.ok) throw new Error(`image-load-failed: status ${resp.status}`)
+        const buf = await resp.arrayBuffer()
+        const mime = res.mime && /^image\//i.test(res.mime) ? res.mime : 'image/png'
+        dataUrl = `data:${mime};base64,${arrayBufferToBase64(buf)}`
+      } else if (res?.url && /^https?:/i.test(res.url)) {
+        fail(src, 'remote', '远程图片（离线导出不下载）')
+        continue
+      } else {
+        throw new Error('image-load-failed: empty image result')
+      }
+      if (!/^data:image\//i.test(dataUrl)) {
+        fail(src, 'unsupported', '不支持的图片格式')
+        continue
+      }
+      if (!(await verifyDataImage(dataUrl))) {
+        fail(src, 'decode', '图片无法解码')
+        continue
+      }
+      if (entry && zipImages) {
+        const encoded = dataUrl.split(',', 2)[1]
+        const binary = atob(encoded)
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+        zipImages.set(entry, bytes)
+      } else success.set(src, dataUrl)
+    } catch (e: unknown) {
+      const info = doc.classifyExportImageFailure(errorMessage(e))
+      fail(src, info.kind, info.reason)
+    }
+  }
+  if (snap.generation !== imageGeneration) {
+    status.value = '文档已切换，已取消导出'
+    return null
+  }
+  if (zipImages) {
+    if (failures.length) throw new Error('图片未能打包：' + failures.map(f => f.src + '（' + f.reason + '）').join('、'))
+    return { title: doc.exportTitleFromName(snap.name), root }
+  }
+  for (const [src, dataUrl] of success) doc.inlineImageElements(root, src, dataUrl)
+  if (failures.length) {
+    const cont = await askContinueExport(failures)
+    if (!cont) {
+      status.value = '已取消导出'
+      return null
+    }
+    for (const f of failures) {
+      for (const img of Array.from(root.querySelectorAll<HTMLImageElement>('img'))) {
+        if ((img.getAttribute('src') || '') === f.src) doc.replaceMissingImage(img, f.reason)
+      }
+    }
+  }
+  for (const img of Array.from(root.querySelectorAll<HTMLImageElement>('img'))) {
+    const src = img.getAttribute('src') || ''
+    if (!/^data:image\//i.test(src)) doc.replaceMissingImage(img, '无法嵌入')
+  }
+  return { title: doc.exportTitleFromName(snap.name), root }
+}
+
+async function startZipExport() {
+  if (exportBusy.value) return
+  exportBusy.value = true
+  const snap = captureExportSnapshot()
+  status.value = '正在打包 Markdown 和图片…'
+  try {
+    const images = new Map<string, Uint8Array>()
+    const prep = await prepareExportContent(snap, images)
+    if (!prep) return
+    const { packDocument } = await import('./lib/document-zip')
+    if (snap.generation !== imageGeneration) {
+      status.value = '文档已切换，已取消导出'
+      return
+    }
+    const bytes = packDocument(prep.title + '.md', snap.source, images)
+    const name = prep.title + '.zip'
+    const dest = await SaveZipExport(name, arrayBufferToBase64(bytes), snap.path)
+    status.value = dest ? '已导出 ZIP：' + name : '已取消导出'
+  } catch (e) {
+    status.value = '打包失败：' + errorMessage(e)
+  } finally {
+    exportBusy.value = false
+  }
+}
+
+async function startHtmlExport() {
+  if (exportBusy.value) return
+  exportBusy.value = true
+  status.value = '正在准备导出…'
+  try {
+    const snap = captureExportSnapshot()
+    const prep = await prepareExportContent(snap)
+    if (!prep) return
+    status.value = '正在生成 HTML…'
+    const doc = await loadExportDoc()
+    const baseCss = await doc.collectBaseCss()
+    if (snap.generation !== imageGeneration) {
+      status.value = '文档已切换，已取消导出'
+      return
+    }
+    const html = doc.buildStandaloneHtml({
+      title: prep.title,
+      bodyHtml: prep.root.innerHTML,
+      baseCss,
+      dark: theme.value === 'dark',
+    })
+    status.value = '等待选择保存位置…'
+    const exportName = doc.exportDefaultName(snap.name, 'html')
+    const dest = await SaveHtmlExport(exportName, html, snap.path)
+    status.value = dest
+      ? `已导出 HTML：${/^content:\/\//i.test(dest) ? exportName : baseName(dest)}`
+      : '已取消导出 HTML'
+  } catch (e: unknown) {
+    const doc = await loadExportDoc()
+    status.value = doc.describeExportError(errorMessage(e), 'html')
+  } finally {
+    exportBusy.value = false
+  }
+}
+
+async function startPdfExport() {
+  if (exportBusy.value) return
+  exportBusy.value = true
+  status.value = '正在准备 PDF 导出…'
+  try {
+    const snap = captureExportSnapshot()
+    const prep = await prepareExportContent(snap)
+    if (!prep) return
+    const doc = await loadExportDoc()
+    const baseCss = await doc.collectBaseCss()
+    if (snap.generation !== imageGeneration) {
+      status.value = '文档已切换，已取消导出'
+      return
+    }
+    pdfExportError.value = ''
+    pdfExportNotice.value = ''
+    status.value = ''
+    pdfSession.value = {
+      title: prep.title,
+      sourceName: snap.name,
+      bodyHtml: prep.root.innerHTML,
+      baseCss,
+      sourcePath: snap.path,
+    }
+  } catch (e: unknown) {
+    const doc = await loadExportDoc()
+    status.value = doc.describeExportError(errorMessage(e), 'pdf')
+  } finally {
+    exportBusy.value = false
+  }
+}
+
+async function savePdfExport(payload: { html: string; defaultName: string }) {
+  if (pdfExporting.value || !pdfSession.value) return
+  pdfExporting.value = true
+  pdfExportError.value = ''
+  pdfExportNotice.value = ''
+  try {
+    const dest = await SavePdfExport(payload.defaultName, payload.html, pdfSession.value.sourcePath)
+    if (dest) {
+      const shown = /^content:\/\//i.test(dest) ? payload.defaultName : baseName(dest)
+      status.value = `已导出 PDF：${shown}`
+      pdfSession.value = null
+    } else {
+      pdfExportNotice.value = '已取消导出'
+      status.value = '已取消导出 PDF'
+    }
+  } catch (e: unknown) {
+    const doc = await loadExportDoc()
+    pdfExportError.value = doc.describeExportError(errorMessage(e), 'pdf')
+  } finally {
+    pdfExporting.value = false
+  }
+}
+
+function closePdfDialog() {
+  if (pdfExporting.value) return
+  pdfSession.value = null
+  pdfExportError.value = ''
+  pdfExportNotice.value = ''
+}
+
+// ---- draft recovery (P0-02) ----
+// List every stored draft with a preview; the user may restore one, discard
+// one (ClearDraft), or defer all of them. Restoring never writes the original.
 async function recoverLatestDraft() {
   try {
     const drafts = (await ListDrafts()) || []
     if (!drafts.length) return
-    const latest = drafts[0] // Go side returns them newest-first
-    const content = await LoadDraft(latest.key)
-    if (!content) return
-    draftRecoverInfo.value = {
-      key: latest.key,
-      content,
-      name: await draftDisplayName(latest.key),
+    const items: DraftRecoverItem[] = []
+    for (const d of drafts) {
+      try {
+        const content = await LoadDraft(d.key)
+        if (!content) continue
+        items.push({
+          key: d.key,
+          content,
+          name: await draftDisplayName(d.key),
+          modTime: d.modTime,
+          excerpt: draftPreview(content, 80),
+        })
+      } catch {
+        // Skip one unreadable draft; the rest stay selectable.
+      }
     }
+    if (!items.length) return
+    draftRecoverItems.value = items
+    draftRecoverKey.value = items[0].key
     draftRecoverVisible.value = true
   } catch {
     // No drafts / binding failure — nothing to recover, stay silent.
@@ -240,9 +654,14 @@ async function draftDisplayName(key: string): Promise<string> {
 }
 
 async function confirmRecoverDraft() {
-  const info = draftRecoverInfo.value
+  const info = selectedDraft.value
   draftRecoverVisible.value = false
-  if (!info) return
+  draftRecoverItems.value = []
+  draftRecoverKey.value = ''
+  if (!info) {
+    releaseStartupHold()
+    return
+  }
   // Bind the draft to the currently loaded document, or make it untitled.
   // sha1(uri) is irreversible, so the only safe test is key equality against
   // the open document. An unbound draft clears filePath: otherwise it would
@@ -260,6 +679,10 @@ async function confirmRecoverDraft() {
   if (target.kind === 'untitled') {
     currentName.value = ''
     readonly.value = false
+    // A fresh unnamed document uses the editor's canonical encoding/newline.
+    fileEnc.value = 'utf-8'
+    fileNewline.value = 'lf'
+    baselineSha = ''
   }
   loadEditorDocument(info.content)
   // The recovered edits stay dirty so a follow-up autosave re-persists them
@@ -267,15 +690,38 @@ async function confirmRecoverDraft() {
   markDirty()
   renderDocument()
   setTimeout(() => { loadingFile = false }, 0)
-  draftRecoverInfo.value = null
   status.value = '已恢复未保存的草稿'
   releaseStartupHold()
 }
 
 function rejectRecoverDraft() {
-  // Keep the draft on disk — the user may recover later (todo 10d).
+  // 暂不: keep every draft on disk for a later recovery.
   draftRecoverVisible.value = false
-  draftRecoverInfo.value = null
+  draftRecoverItems.value = []
+  draftRecoverKey.value = ''
+  releaseStartupHold()
+}
+
+async function discardSelectedDraft() {
+  const info = selectedDraft.value
+  if (!info) return
+  try {
+    await ClearDraft(info.key)
+  } catch (e: unknown) {
+    status.value = '放弃草稿失败：' + errorMessage(e)
+    return
+  }
+  draftRecoverItems.value = draftRecoverItems.value.filter((d) => d.key !== info.key)
+  if (draftRecoverItems.value.length) {
+    if (!draftRecoverItems.value.some((d) => d.key === draftRecoverKey.value)) {
+      draftRecoverKey.value = draftRecoverItems.value[0].key
+    }
+    status.value = '已放弃所选草稿'
+    return
+  }
+  draftRecoverVisible.value = false
+  draftRecoverKey.value = ''
+  status.value = '已放弃草稿'
   releaseStartupHold()
 }
 
@@ -304,21 +750,63 @@ let readingAnchor: ReadingAnchor | null = null
 let readingSaveTimer: ReturnType<typeof setTimeout> | null = null
 let pendingAnchorRestore: ReadingAnchor | null = null
 let pendingScrollReset = false
-// Image lightbox (todo 6 + v0.3.1 zoom/pan/original view).
-const lightboxVisible = ref(false)
-const lightboxSrc = ref('')
-const lightboxImgEl = ref<HTMLImageElement | null>(null)
-const lightboxState = ref<LightboxState>({ zoom: 1, x: 0, y: 0 })
-const lightboxBase = ref({ width: 0, height: 0 })
-const lightboxNatural = ref({ width: 0, height: 0 })
-let lightboxPointers = new Map<number, { x: number; y: number }>()
-let lightboxDrag: { x: number; y: number; state: LightboxState } | null = null
-let lightboxPinch: { dist: number; state: LightboxState; mid: { x: number; y: number } } | null = null
-let lightboxLastTap = { t: 0, x: 0, y: 0 }
-let lightboxTouchHandledAt = 0
-// Draft recovery prompt (todo 10) — reuses the switchConfirm modal styling.
+// Image gallery viewer (v0.4.0 P1-03): on-demand loading of the current image,
+// gallery order mirrors preview DOM order, transforms live in ImageViewer.vue.
+const galleryVisible = ref(false)
+const galleryItems = ref<GalleryItem[]>([])
+const galleryIndex = ref(0)
+const galleryUrl = ref('')
+const galleryLoading = ref(false)
+const galleryError = ref('')
+// v0.4.0 P1-05/P1-06: self-contained HTML / paginated PDF export state.
+const exportBusy = ref(false)
+const exportFailuresVisible = ref(false)
+const exportFailures = ref<ExportImageFailure[]>([])
+let exportFailureResolver: ((cont: boolean) => void) | null = null
+const pdfSession = ref<{
+  title: string
+  sourceName: string
+  bodyHtml: string
+  baseCss: string
+  sourcePath: string
+} | null>(null)
+const pdfExporting = ref(false)
+const pdfExportError = ref('')
+const pdfExportNotice = ref('')
+let galleryGen = 0
+// Math formula viewer (v0.4.0 P1-02).
+const mathViewer = ref<{ source: string; html: string; error: string; line: number; occurrence: number } | null>(null)
+// Immersive reading (v0.4.0 P1-01).
+const immersive = ref(false)
+const chromeVisible = ref(true)
+const immersivePrefs = ref<ImmersivePrefs>(
+  parseImmersivePrefs(localStorage.getItem(IMMERSIVE_PREFS_STORAGE_KEY)),
+)
+const previewScrollTop = ref(0)
+const previewScrollHeight = ref(0)
+const previewClientHeight = ref(0)
+let preImmersive: { viewMode: ViewMode; outlineVisible: boolean } | null = null
+let suppressViewPersist = false
+let previewPointerDown: { x: number; y: number; pointerType: string } | null = null
+// Draft recovery prompt (P0-02): lists every stored draft with a preview so
+// multiple documents never get silently mixed; restore keeps the original file
+// untouched until an explicit save.
+interface DraftRecoverItem {
+  key: string
+  content: string
+  name: string
+  modTime: number
+  excerpt: string
+}
 const draftRecoverVisible = ref(false)
-const draftRecoverInfo = ref<{ key: string; content: string; name?: string } | null>(null)
+const draftRecoverItems = ref<DraftRecoverItem[]>([])
+const draftRecoverKey = ref('')
+const selectedDraft = computed(
+  () => draftRecoverItems.value.find((d) => d.key === draftRecoverKey.value) || draftRecoverItems.value[0] || null,
+)
+const selectedDraftPreview = computed(() =>
+  selectedDraft.value ? draftPreview(selectedDraft.value.content, 4000) : '',
+)
 
 // Startup-ready gate (todo 17): notifyBridgeReady fires at most once, only after
 // the draft-recovery modal (if any) has settled. Desktop's notifyBridgeReady is
@@ -398,6 +886,140 @@ function openReadingSettings() {
 }
 function resetReadingSettings() {
   readingSettings.value = { ...DEFAULT_READING_SETTINGS }
+  themeMode.value = 'system'
+  immersivePrefs.value = parseImmersivePrefs(null)
+  autoBackup.value = parseAutoBackup(null)
+}
+
+// ---- v0.4.0 P1-01: reading metrics + immersive reading ---------------------
+function syncPreviewMetrics() {
+  const pv = previewEl.value
+  if (!pv) return
+  previewScrollTop.value = pv.scrollTop
+  previewScrollHeight.value = pv.scrollHeight
+  previewClientHeight.value = pv.clientHeight
+  const max = pv.scrollHeight - pv.clientHeight
+  progressPct.value = max > 0 ? Math.min(100, Math.max(0, (pv.scrollTop / max) * 100)) : 0
+}
+const readingMetrics = computed(() =>
+  computeReadingMetrics({
+    scrollTop: previewScrollTop.value,
+    scrollHeight: previewScrollHeight.value,
+    clientHeight: previewClientHeight.value,
+    totalWords: stats.value.words,
+  }),
+)
+const readingPercentDisplay = computed(() => formatReadingPercent(readingMetrics.value.percent))
+const activeChapter = computed(() => currentChapterName(outline.value, activeOutlineLine.value))
+
+function applyNativeImmersive() {
+  SetImmersive(immersive.value, immersivePrefs.value.keepAwake).catch(() => {})
+}
+function overlayBlocksChromeHide(): boolean {
+  return Boolean(
+    menu.value ||
+      readingSettingsVisible.value ||
+      backupSettingsVisible.value ||
+      conflictVisible.value ||
+      draftRecoverVisible.value ||
+      exitConfirmVisible.value ||
+      fileChangedVisible.value ||
+      switchConfirmVisible.value ||
+      saveAsUtf8ConfirmVisible.value ||
+      mathViewer.value ||
+      galleryVisible.value,
+  )
+}
+async function enterImmersive() {
+  if (immersive.value) return
+  closeMenu()
+  flushCurrentReadingPosition()
+  const anchor = readingAnchor
+  preImmersive = { viewMode: viewMode.value, outlineVisible: outlineVisible.value }
+  immersive.value = true
+  chromeVisible.value = false
+  if (viewMode.value !== 'preview' || outlineVisible.value) {
+    suppressViewPersist = true
+    viewMode.value = 'preview'
+    outlineVisible.value = false
+    await nextTick()
+    suppressViewPersist = false
+  }
+  applyNativeImmersive()
+  await nextTick()
+  const pv = previewEl.value
+  if (pv) {
+    if (pendingAnchorRestore) {
+      restoreReadingAnchor(pv, pendingAnchorRestore)
+      readingAnchor = pendingAnchorRestore
+      pendingAnchorRestore = null
+    } else if (anchor) {
+      restoreReadingAnchor(pv, anchor)
+    }
+    syncPreviewMetrics()
+  }
+}
+async function exitImmersive() {
+  if (!immersive.value) return
+  flushCurrentReadingPosition()
+  const anchor = readingAnchor
+  const prev = preImmersive
+  preImmersive = null
+  immersive.value = false
+  chromeVisible.value = true
+  if (prev && (viewMode.value !== prev.viewMode || outlineVisible.value !== prev.outlineVisible)) {
+    suppressViewPersist = true
+    viewMode.value = prev.viewMode
+    outlineVisible.value = prev.outlineVisible
+    await nextTick()
+    suppressViewPersist = false
+  }
+  applyNativeImmersive()
+  await nextTick()
+  if (viewMode.value !== 'edit') {
+    const pv = previewEl.value
+    if (pv && anchor) restoreReadingAnchor(pv, anchor)
+    syncPreviewMetrics()
+  }
+}
+function toggleImmersive() {
+  if (immersive.value) void exitImmersive()
+  else void enterImmersive()
+}
+function enterImmersiveFromMenu() {
+  closeMenu()
+  void enterImmersive()
+}
+function exitImmersiveFromMenu() {
+  closeMenu()
+  void exitImmersive()
+}
+function toggleImmersiveOutline() {
+  outlineVisible.value = !outlineVisible.value
+}
+function onImmersiveMouseMove(e: MouseEvent) {
+  if (!immersive.value || isPhone.value) return
+  if (e.clientY <= 56) {
+    chromeVisible.value = true
+  } else if (e.clientY > 110 && chromeVisible.value && !overlayBlocksChromeHide()) {
+    chromeVisible.value = false
+  }
+}
+function handlePreviewPointerDown(e: PointerEvent) {
+  previewPointerDown = { x: e.clientX, y: e.clientY, pointerType: e.pointerType }
+}
+function handleImmersiveTap(e: MouseEvent) {
+  if (!immersive.value) return
+  const touch = previewPointerDown?.pointerType === 'touch'
+  if (!isPhone.value && !touch) return
+  if (previewPointerDown && Math.hypot(e.clientX - previewPointerDown.x, e.clientY - previewPointerDown.y) > 10) {
+    return
+  }
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed && sel.rangeCount && previewEl.value?.contains(sel.anchorNode)) return
+  const target = e.target as HTMLElement
+  if (target.closest('a,img,.md-math,button,input,select,textarea,pre')) return
+  chromeVisible.value = !chromeVisible.value
 }
 const outline = ref<OutlineItem[]>([])
 let scrollLockUntil = 0
@@ -411,7 +1033,9 @@ watch(viewMode, (v) => {
 })
 
 watch(viewMode, (v) => {
-  try { localStorage.setItem('mdview.viewMode', v) } catch { /* ignore */ }
+  if (!suppressViewPersist) {
+    try { localStorage.setItem('mdview.viewMode', v) } catch { /* ignore */ }
+  }
   // Coming back from display:none the editor must re-measure its layout.
   if (v !== 'preview' && editorView) nextTick(() => editorView?.requestMeasure())
   // Deferred preview in pure edit mode: flush it before the preview is shown.
@@ -430,15 +1054,20 @@ watch(viewMode, (v) => {
   } else if (previewStale) {
     render()
   }
+  if (findVisible.value && findText.value) {
+    matchIndex.value = 0
+    void recomputeSearch()
+  }
   if (v !== 'edit') nextTick(() => {
     const pv = previewEl.value
     if (!pv) return
     if (readingAnchor) restoreReadingAnchor(pv, readingAnchor)
     else if (v === 'preview') rememberReadingPosition(pv)
+    syncPreviewMetrics()
   })
 })
 watch(outlineVisible, (v) => {
-  if (window.innerWidth <= 790) return
+  if (suppressViewPersist || window.innerWidth <= 790) return
   try { localStorage.setItem('mdview.outline', v ? '1' : '0') } catch { /* ignore */ }
 })
 // D4: a resize across the 640px breakpoint re-checks the split guard (a
@@ -452,18 +1081,31 @@ function onWindowResize() {
   if (isPhone.value && viewMode.value === 'split') viewMode.value = 'preview'
   if (layoutWidth !== window.innerWidth) {
     layoutWidth = window.innerWidth
-    nextTick(restoreReadingPosition)
+    nextTick(() => {
+      restoreReadingPosition()
+      syncPreviewMetrics()
+    })
   }
 }
+watch(immersivePrefs, (prefs) => {
+  try { localStorage.setItem(IMMERSIVE_PREFS_STORAGE_KEY, serializeImmersivePrefs(prefs)) } catch { /* ignore */ }
+  if (immersive.value) applyNativeImmersive()
+}, { deep: true })
 watch(themeMode, (v) => {
   try { localStorage.setItem('mdview.themeMode', v) } catch { /* ignore */ }
+})
+watch(autoBackup, (v) => {
+  try { localStorage.setItem(AUTO_BACKUP_STORAGE_KEY, serializeAutoBackup(v)) } catch { /* ignore */ }
 })
 watch(theme, (v) => {
   if (editorView) setEditorHighlight(editorView, v === 'dark')
 })
 watch(readingSettings, (v) => {
   try { localStorage.setItem(READING_SETTINGS_STORAGE_KEY, serializeReadingSettings(v)) } catch { /* ignore */ }
-  nextTick(restoreReadingPosition)
+  nextTick(() => {
+    restoreReadingPosition()
+    syncPreviewMetrics()
+  })
 }, { deep: true })
 
 const menu = ref<'recent' | 'more' | null>(null)
@@ -508,182 +1150,338 @@ function gotoOutlineMobile(o: OutlineItem) {
 // but the guard keeps any other path (e.g. a stale stored value) safe too.
 function setViewMode(mode: ViewMode) {
   if (isPhone.value && mode === 'split') mode = coerceViewModeForPhone(mode)
+  if (immersive.value && mode !== 'preview') {
+    // Leaving immersive reading restores the saved layout first, then applies
+    // the requested view mode.
+    void exitImmersive().then(() => {
+      if (isPhone.value && mode === 'split') mode = coerceViewModeForPhone(mode)
+      viewMode.value = mode
+    })
+    return
+  }
   viewMode.value = mode
 }
 
-// ---- find ----
+// ---- find & replace (v0.4.0 P1-04) ----
+// Preview mode searches the rendered visible text; edit/split modes search the
+// Markdown source. Replace always targets the editable source and is disabled
+// in preview mode and for read-only documents.
 const findVisible = ref(false)
 const findText = ref('')
-const matchPositions = ref<number[]>([])
+const replaceText = ref('')
+const replaceOpen = ref(false)
+const findCaseSensitive = ref(false)
+const findRegex = ref(false)
+const findInputEl = ref<HTMLInputElement | null>(null)
+const replaceInputEl = ref<HTMLInputElement | null>(null)
+const findMatches = ref<TextMatch[]>([])
+const previewSearchOutcome = ref<PreviewSearchOutcome | null>(null)
 const matchIndex = ref(0)
 const findCapped = ref(false)
-const findInputEl = ref<HTMLInputElement | null>(null)
+const findError = ref('')
+let searchSeq = 0
+let pendingSourceSeq = 0
 
-function computeMatches() {
-  const q = findText.value
-  if (!q) {
-    matchPositions.value = []
-    matchIndex.value = 0
-    return
-  }
-  const hay = source.value.toLowerCase()
-  const needle = q.toLowerCase()
-  const idxs: number[] = []
-  let i = hay.indexOf(needle)
-  while (i !== -1 && idxs.length < 10000) {
-    idxs.push(i)
-    i = hay.indexOf(needle, i + needle.length)
-  }
-  matchPositions.value = idxs
-  if (matchIndex.value >= idxs.length) matchIndex.value = 0
+const findScopeMode = computed(() => searchScope(viewMode.value))
+const findCount = computed(() => {
+  if (findScopeMode.value === 'rendered') return previewSearchOutcome.value?.matches.length || 0
+  return findMatches.value.length
+})
+const findCountLabel = computed(() => {
+  if (!findText.value || findError.value) return ''
+  const n = findCount.value
+  if (!n) return '无结果'
+  const idx = Math.min(matchIndex.value, n - 1)
+  return `${idx + 1}/${n}${findCapped.value ? '+' : ''}`
+})
+const findScopeHint = computed(() => {
+  const scope = findScopeMode.value === 'rendered' ? '搜索范围：预览正文' : '搜索范围：Markdown 源码'
+  const reason = replaceOpen.value ? replaceBlockedReason(viewMode.value, readonly.value) : ''
+  return reason ? `${scope} · ${reason}` : scope
+})
+const replaceEnabled = computed(() => replaceAllowed(viewMode.value, readonly.value))
+
+function currentSearchOptions(): SearchOptions {
+  return { caseSensitive: findCaseSensitive.value, regex: findRegex.value }
 }
 
-watch(findText, () => {
-  computeMatches()
-  applyFindHighlights()
-  if (matchPositions.value.length) gotoMatch(matchIndex.value)
-})
+function clearFindHighlights() {
+  const root = previewEl.value
+  if (root) clearPreviewHighlights(root)
+  if (editorView) clearEditorSearchMarks(editorView)
+}
 
-function openFind() {
+function clearSearchState() {
+  searchSeq += 1
+  findMatches.value = []
+  previewSearchOutcome.value = null
+  findError.value = ''
+  findCapped.value = false
+  matchIndex.value = 0
+  clearFindHighlights()
+}
+
+function finishPreviewSearch(outcome: PreviewSearchOutcome, resetIndex: boolean) {
+  previewSearchOutcome.value = outcome
+  findMatches.value = []
+  findError.value = outcome.error
+  findCapped.value = outcome.capped
+  const n = outcome.matches.length
+  if (resetIndex || matchIndex.value >= n) matchIndex.value = 0
+  const root = previewEl.value
+  if (!root) return
+  if (outcome.error) {
+    clearPreviewHighlights(root)
+    clearEditorSearchMarks(editorView)
+    return
+  }
+  applyPreviewHighlights(root, outcome, matchIndex.value)
+  if (n) gotoPreviewMatch(matchIndex.value)
+}
+
+function applySplitPreviewHighlights(seq = searchSeq) {
+  // The split preview shares the regex worker with the editable source.
+  if (pendingSourceSeq === seq) return
+  const root = previewEl.value
+  if (!root) return
+  clearPreviewHighlights(root)
+  if (!findVisible.value || !findText.value || viewMode.value !== 'split') return
+  const opts = currentSearchOptions()
+  const blocks = collectPreviewBlocks(root)
+  if (!opts.regex) {
+    const outcome = findPreviewMatches(blocks, findText.value, opts)
+    if (outcome.error) return
+    applyPreviewHighlights(root, outcome, -1)
+    return
+  }
+  const query = findText.value
+  void searchTextsAsync(blocks.map((b) => b.text), query, opts).then((res) => {
+    if (seq !== searchSeq || !findVisible.value || viewMode.value !== 'split' || findText.value !== query) return
+    if (res.error) return
+    const outcome = mapBlockMatchResults(blocks, res.results, MAX_SEARCH_MATCHES, res.error)
+    outcome.capped = outcome.capped || res.capped
+    const currentRoot = previewEl.value
+    if (currentRoot === root) applyPreviewHighlights(root, outcome, -1)
+  })
+}
+
+function finishSourceSearch(matches: TextMatch[], error: string, capped: boolean, resetIndex: boolean) {
+  findMatches.value = matches
+  previewSearchOutcome.value = null
+  findError.value = error
+  findCapped.value = capped
+  if (resetIndex || matchIndex.value >= matches.length) matchIndex.value = 0
+  if (error) {
+    clearFindHighlights()
+    return
+  }
+  if (editorView) setEditorSearchMarks(editorView, matches, matchIndex.value)
+  if (viewMode.value === 'split') applySplitPreviewHighlights()
+  else clearPreviewHighlights(previewEl.value)
+  if (matches.length && viewMode.value !== 'preview') gotoMatch(matchIndex.value)
+}
+
+async function recomputeSearch(resetIndex = false) {
+  const seq = ++searchSeq
+  const query = findText.value
+  const opts = currentSearchOptions()
+  if (opts.regex) {
+    findMatches.value = []
+    previewSearchOutcome.value = null
+    findCapped.value = false
+    findError.value = ''
+    clearFindHighlights()
+  }
+  if (!findVisible.value || !query) {
+    findMatches.value = []
+    previewSearchOutcome.value = null
+    findError.value = ''
+    findCapped.value = false
+    clearFindHighlights()
+    if (!query) matchIndex.value = 0
+    return
+  }
+  if (findScopeMode.value === 'rendered') {
+    const root = previewEl.value
+    if (!root) {
+      findMatches.value = []
+      previewSearchOutcome.value = null
+      return
+    }
+    clearPreviewHighlights(root)
+    clearEditorSearchMarks(editorView)
+    const blocks = collectPreviewBlocks(root)
+    if (!opts.regex) {
+      const outcome = findPreviewMatches(blocks, query, opts)
+      if (seq !== searchSeq) return
+      finishPreviewSearch(outcome, resetIndex)
+      return
+    }
+    const res = await searchTextsAsync(blocks.map((b) => b.text), query, opts)
+    if (seq !== searchSeq) return
+    if (res.error) {
+      finishPreviewSearch({ matches: [], error: res.error, capped: false, blocks }, resetIndex)
+      return
+    }
+    const outcome = mapBlockMatchResults(blocks, res.results, MAX_SEARCH_MATCHES, res.error)
+    outcome.capped = outcome.capped || res.capped
+    finishPreviewSearch(outcome, resetIndex)
+    return
+  }
+  clearPreviewHighlights(previewEl.value)
+  const text = source.value
+  if (!opts.regex) {
+    const out = findMatchesInText(text, query, opts)
+    if (seq !== searchSeq) return
+    finishSourceSearch(out.matches, out.error, out.capped, resetIndex)
+    return
+  }
+  pendingSourceSeq = seq
+  const res = await searchTextsAsync([text], query, opts)
+  if (seq !== searchSeq) return
+  pendingSourceSeq = 0
+  if (res.error) {
+    finishSourceSearch([], res.error, false, resetIndex)
+    return
+  }
+  const r = res.results[0] || { matches: [], capped: false }
+  finishSourceSearch(r.matches, '', r.capped || res.capped, resetIndex)
+}
+
+function gotoPreviewMatch(index: number) {
+  const root = previewEl.value
+  const outcome = previewSearchOutcome.value
+  if (!root || !outcome) return
+  if (!markPreviewCurrent(root, index)) {
+    clearPreviewHighlights(root)
+    outcome.blocks = collectPreviewBlocks(root)
+    applyPreviewHighlights(root, outcome, index)
+    if (!markPreviewCurrent(root, index)) scrollPreviewMatchTarget(outcome, index)
+  }
+}
+
+function gotoMatch(i: number) {
+  const n = findScopeMode.value === 'rendered'
+    ? previewSearchOutcome.value?.matches.length || 0
+    : findMatches.value.length
+  if (!n) return
+  matchIndex.value = ((Math.trunc(i) % n) + n) % n
+  if (findScopeMode.value === 'rendered') {
+    gotoPreviewMatch(matchIndex.value)
+    return
+  }
+  const m = findMatches.value[matchIndex.value]
+  if (!m) return
+  if (editorView && viewMode.value !== 'preview') {
+    // Keep focus in the search field so repeated Enter never edits the selection.
+    scrollLockUntil = Date.now() + 60
+    editorView.dispatch({
+      selection: { anchor: m.from, head: m.to },
+      effects: EditorView.scrollIntoView(m.from, { y: 'center' }),
+    })
+    setEditorSearchMarks(editorView, findMatches.value, matchIndex.value)
+    if (viewMode.value === 'split') {
+      const line = source.value.slice(0, m.from).split('\n').length
+      scrollPreviewToLine(line)
+    }
+  }
+}
+
+function openFind(withReplace = false) {
   closeMenu()
   readingSettingsVisible.value = false
   findVisible.value = true
-  computeMatches()
+  if (withReplace) replaceOpen.value = true
+  void recomputeSearch(true)
   nextTick(() => {
     findInputEl.value?.focus()
     findInputEl.value?.select()
   })
-  if (matchPositions.value.length) {
-    applyFindHighlights()
-    gotoMatch(matchIndex.value)
-  }
 }
 
 function closeFind() {
   findVisible.value = false
-  clearFindHighlights()
+  replaceOpen.value = false
+  clearSearchState()
 }
 
 function findNext(back: boolean) {
   if (!findText.value) return
-  computeMatches()
-  const n = matchPositions.value.length
-  if (!n) return
-  gotoMatch(back ? matchIndex.value - 1 : matchIndex.value + 1, false)
-}
-
-function gotoMatch(i: number, keepInput = true) {
-  const idxs = matchPositions.value
-  if (!idxs.length) return
-  matchIndex.value = ((i % idxs.length) + idxs.length) % idxs.length
-  const pos = idxs[matchIndex.value]
-  const len = findText.value.length
-  if (viewMode.value !== 'preview' && editorView) {
-    // Typing a partial match must not send the remaining keystrokes into the document.
-    if (!keepInput && viewMode.value === 'edit') editorView.focus()
-    // Lock before dispatch: the programmatic editor scroll must not win the
-    // race against the preview mark centering below.
-    scrollLockUntil = Date.now() + 60
-    editorView.dispatch({
-      selection: { anchor: pos, head: pos + len },
-      effects: EditorView.scrollIntoView(pos, { y: 'center' }),
-    })
-  }
-  const marks = previewEl.value?.querySelectorAll('mark.find-hit')
-  if (viewMode.value !== 'edit' && marks && marks.length) {
-    scrollLockUntil = Date.now() + 60
-    markCurrentHit()
-  } else if (viewMode.value === 'preview') {
-    scrollPreviewToLine(source.value.slice(0, pos).split('\n').length)
-  }
-}
-
-// ---- preview match highlighting ----
-// The preview is rendered HTML, so matches are wrapped in <mark> by walking
-// text nodes — a plain string replace could hit tag attributes. Marking the
-// current hit keeps F3 navigation visible in preview-only mode too.
-
-function clearFindHighlights() {
-  const root = previewEl.value
-  if (!root) return
-  root.querySelectorAll('mark.find-hit').forEach(m => {
-    const parent = m.parentNode
-    if (!parent) return
-    while (m.firstChild) parent.insertBefore(m.firstChild, m)
-    m.remove()
-    parent.normalize()
-  })
-}
-
-function applyFindHighlights() {
-  const root = previewEl.value
-  if (!root) return
-  clearFindHighlights()
-  const q = findText.value
-  if (!findVisible.value || !q) {
-    findCapped.value = false
+  if (!findCount.value) {
+    void recomputeSearch()
     return
   }
-  const needle = q.toLowerCase()
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode(node: Node) {
-      const t = node as Text
-      const p = t.parentElement
-      if (!p || !t.nodeValue) return NodeFilter.FILTER_REJECT
-      if (p.closest('annotation, script, style, mark')) return NodeFilter.FILTER_REJECT
-      return t.nodeValue.toLowerCase().includes(needle)
-        ? NodeFilter.FILTER_ACCEPT
-        : NodeFilter.FILTER_REJECT
-    },
-  })
-  const targets: Text[] = []
-  let n: Node | null
-  while ((n = walker.nextNode())) targets.push(n as Text)
-  // Cap the number of wrapped <mark> elements so a huge document can't freeze
-  // the UI building thousands of nodes. Once we hit the cap we stop wrapping and
-  // surface "500+" in the find counter.
-  const MAX_MARKS = 500
-  let k = 0
-  let capped = false
-  for (const node of targets) {
-    const text = node.nodeValue || ''
-    const lower = text.toLowerCase()
-    const frag = document.createDocumentFragment()
-    let last = 0
-    let idx = lower.indexOf(needle)
-    while (idx !== -1) {
-      if (k >= MAX_MARKS) {
-        capped = true
-        break
-      }
-      if (idx > last) frag.appendChild(document.createTextNode(text.slice(last, idx)))
-      const mark = document.createElement('mark')
-      mark.className = k === matchIndex.value ? 'find-hit find-current' : 'find-hit'
-      mark.textContent = text.slice(idx, idx + needle.length)
-      frag.appendChild(mark)
-      k++
-      last = idx + needle.length
-      idx = lower.indexOf(needle, last)
-    }
-    if (capped) {
-      // Flush the remainder of this node as plain text, then stop entirely.
-      frag.appendChild(document.createTextNode(text.slice(last)))
-      node.parentNode?.replaceChild(frag, node)
-      break
-    }
-    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)))
-    node.parentNode?.replaceChild(frag, node)
-  }
-  findCapped.value = capped
+  gotoMatch(back ? matchIndex.value - 1 : matchIndex.value + 1)
 }
 
-function markCurrentHit() {
-  const marks = previewEl.value?.querySelectorAll('mark.find-hit')
-  if (!marks || !marks.length) return
-  marks.forEach((m, i) => m.classList.toggle('find-current', i === matchIndex.value))
-  const idx = Math.min(matchIndex.value, marks.length - 1)
-  marks[idx]?.scrollIntoView({ block: 'center' })
+function toggleFindOption(which: 'case' | 'regex') {
+  if (which === 'case') findCaseSensitive.value = !findCaseSensitive.value
+  else findRegex.value = !findRegex.value
 }
+
+function toggleReplaceOpen() {
+  replaceOpen.value = !replaceOpen.value
+  if (replaceOpen.value && isPhone.value) nextTick(() => replaceInputEl.value?.focus())
+}
+
+function doReplaceOne() {
+  if (!replaceEnabled.value) {
+    const reason = replaceBlockedReason(viewMode.value, readonly.value)
+    if (reason) status.value = reason
+    return
+  }
+  const matches = findMatches.value
+  if (!matches.length || !editorView) return
+  if (matchIndex.value >= matches.length) matchIndex.value = 0
+  const m = matches[matchIndex.value]
+  const insert = expandReplacement(replaceText.value, m, findRegex.value)
+  editorView.dispatch({
+    changes: { from: m.from, to: m.to, insert },
+    selection: { anchor: m.from + insert.length },
+  })
+  // Source edits mark the document dirty in a watcher that clears stale
+  // status text; surface the replacement count after that flush.
+  void nextTick(() => { status.value = '已替换 1 处' })
+  void recomputeSearch(false)
+}
+
+function doReplaceAll() {
+  if (findCapped.value) return
+  if (!replaceEnabled.value) {
+    const reason = replaceBlockedReason(viewMode.value, readonly.value)
+    if (reason) status.value = reason
+    return
+  }
+  const matches = findMatches.value
+  if (!matches.length || !editorView) return
+  const edits = replacementEdits(matches, replaceText.value, findRegex.value)
+  if (!edits.length) return
+  // One transaction for every edit => a single CodeMirror undo step.
+  editorView.dispatch({ changes: edits })
+  const count = edits.length
+  void nextTick(() => { status.value = `已替换 ${count} 处` })
+  matchIndex.value = 0
+  void recomputeSearch(true)
+}
+
+function onFindInputEnter(e: KeyboardEvent) {
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  findNext(e.shiftKey)
+}
+
+function onReplaceInputEnter(e: KeyboardEvent) {
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  doReplaceOne()
+}
+
+watch(findText, () => {
+  if (findVisible.value) void recomputeSearch(false)
+})
+watch([findCaseSensitive, findRegex], () => {
+  if (findVisible.value) void recomputeSearch(true)
+})
 
 // ---- display name / title / dirty ----
 // The one name every UI surface uses: provider DISPLAY_NAME (Android) or path
@@ -820,11 +1618,15 @@ function resetDocumentImages(root: string | null) {
   imageInFlight.clear()
   imageCache.clear()
   imageFailures.clear()
+  imageSizes.clear()
   pendingPreviewFullReplace = true
 }
 
 function loadEditorDocument(text: string) {
   resetDocumentImages(extractImageRoot(text))
+  closeFind()
+  closeMathViewer()
+  closeGallery()
   saveError.value = ''
   status.value = ''
   closeMenu()
@@ -850,6 +1652,9 @@ function applyLoaded(r: OpenResultLike) {
   // both at their defaults (false / '').
   readonly.value = r.readonly === true
   currentName.value = r.name || ''
+  baselineSha = r.sha256 || ''
+  conflictVisible.value = false
+  conflictInfo.value = null
   markClean()
   refreshRecents()
   renderDocument()
@@ -909,6 +1714,7 @@ function applyOpenText(payload: OpenTextPayload) {
   filePath.value = payload.filePath
   currentName.value = ''
   readonly.value = false
+  baselineSha = ''
   loadEditorDocument(payload.content)
   markDirty()
   renderDocument()
@@ -928,7 +1734,32 @@ function saveAs() {
   return writeDocument(true)
 }
 
-async function writeDocument(asNew: boolean) {
+async function refreshBaseline(path: string) {
+  if (!path) {
+    baselineSha = ''
+    return
+  }
+  try {
+    const state: FileStateLike | null | undefined = await GetFileState(path)
+    baselineSha = state && state.exists ? state.sha256 : ''
+  } catch {
+    // Saved successfully but baseline could not be re-read; drop it so the
+    // next check relies on deletion/read errors instead of a false conflict.
+    baselineSha = ''
+  }
+}
+
+async function createPreOverwriteBackup(path: string) {
+  if (!autoBackup.value) return
+  try {
+    await CreateBackup(path)
+  } catch (e: unknown) {
+    // Abort rather than overwrite without the promised snapshot.
+    throw new Error('auto-backup-failed: ' + errorMessage(e))
+  }
+}
+
+async function writeDocument(asNew: boolean, opts: { overwrite?: boolean } = {}) {
   if (saving.value) return
   saving.value = true
   try {
@@ -936,7 +1767,48 @@ async function writeDocument(asNew: boolean) {
     if (!path) return
     const text = source.value
     const originalPath = filePath.value
-    await SaveFile(path, text, fileEnc.value, fileNewline.value)
+    const originalEnc = fileEnc.value
+    const originalNewline = fileNewline.value
+
+    if (asNew) {
+      // Save-as writes a destination chosen through the native dialog; it does
+      // not compare against the source document. Snapshot an existing target.
+      let destState: FileStateLike | null = null
+      try {
+        destState = (await GetFileState(path)) ?? null
+      } catch {
+        destState = null
+      }
+      if (destState?.exists) await createPreOverwriteBackup(path)
+    } else if (!opts.overwrite) {
+      let state: FileStateLike | null | undefined
+      let readError: string | null = null
+      try {
+        state = (await GetFileState(path)) ?? undefined
+      } catch (e: unknown) {
+        readError = errorMessage(e)
+      }
+      if (readError !== null) {
+        conflictInfo.value = { kind: 'unreadable', message: describeReadError(readError), path }
+        conflictVisible.value = true
+        return
+      }
+      if (state) {
+        const conflict = detectFileConflict(baselineSha, state)
+        if (conflict) {
+          conflictInfo.value = { kind: conflict.kind, message: conflict.message, path }
+          conflictVisible.value = true
+          return
+        }
+        if (state.exists) await createPreOverwriteBackup(path)
+      }
+    } else {
+      // Explicit overwrite after the conflict prompt: with auto-backup on,
+      // snapshot the current disk bytes (including external edits) first.
+      await createPreOverwriteBackup(path)
+    }
+
+    await SaveFile(path, text, originalEnc, originalNewline)
     // A delayed write must never mark newer edits or another document clean.
     if (originalPath !== filePath.value || text !== source.value) return
     saveError.value = ''
@@ -945,6 +1817,7 @@ async function writeDocument(asNew: boolean) {
     else {
       markClean()
       abandonDraftFor(path)
+      await refreshBaseline(path)
     }
   } catch (e: unknown) {
     if (!/cancelled/i.test(String(e))) {
@@ -984,6 +1857,7 @@ async function finalizeSaveAs(p: string) {
   await refreshRecents()
   const entry = recents.value.find((e) => e.id === p)
   currentName.value = entry?.name || ''
+  await refreshBaseline(p)
   updateTitle()
 }
 
@@ -992,12 +1866,92 @@ async function finalizeSaveAs(p: string) {
 // original encoding. The reject path must NOT clear dirty or drop the draft;
 // only a confirmed "另存为 UTF-8" proceeds, and only then does fileEnc flip.
 async function handleUnmappableSave(e: unknown) {
-  const message = e instanceof Error ? e.message : String(e)
+  const message = errorMessage(e)
   if (remedyForToken(message) !== 'save-as-utf8') {
-    saveError.value = message
+    saveError.value = describeSaveError(message)
     return
   }
   saveAsUtf8ConfirmVisible.value = true
+}
+
+function cancelConflict() {
+  conflictVisible.value = false
+  conflictInfo.value = null
+  status.value = '已取消保存，编辑内容保留'
+}
+
+function conflictSaveAs() {
+  conflictVisible.value = false
+  conflictInfo.value = null
+  void writeDocument(true)
+}
+
+async function overwriteConflict() {
+  conflictVisible.value = false
+  conflictInfo.value = null
+  await writeDocument(false, { overwrite: true })
+}
+
+function formatTimestamp(ms: number): string {
+  const d = new Date(ms)
+  return Number.isNaN(d.getTime()) ? '未知时间' : d.toLocaleString()
+}
+
+function formatDraftTimestamp(seconds: number): string {
+  return formatTimestamp(seconds * 1000)
+}
+
+// ---- backup history dialog (P0-02) ----
+async function refreshBackupList() {
+  const path = filePath.value
+  backupSettingsError.value = ''
+  if (!path) {
+    backupList.value = []
+    return
+  }
+  backupListLoading.value = true
+  try {
+    const list = (await ListBackups(path)) || []
+    backupList.value = [...list]
+      .filter((b) => b && typeof b.id === 'string')
+      .sort((a, b) => Number(b.id) - Number(a.id) || (a.id < b.id ? 1 : -1))
+  } catch (e: unknown) {
+    backupList.value = []
+    backupSettingsError.value = '读取备份列表失败：' + errorMessage(e)
+  } finally {
+    backupListLoading.value = false
+  }
+}
+
+function openBackupSettings() {
+  closeMenu()
+  backupSettingsVisible.value = true
+  void refreshBackupList()
+}
+
+async function restoreBackup(info: BackupInfoLike) {
+  const path = filePath.value
+  if (!path || restoringBackupId.value) return
+  restoringBackupId.value = info.id
+  backupSettingsError.value = ''
+  try {
+    const backup: BackupContentLike | null = await LoadBackup(path, info.id)
+    if (!backup || filePath.value !== path) return
+    loadingFile = true
+    loadEditorDocument(backup.content || '')
+    fileEnc.value = backup.encoding || 'utf-8'
+    fileNewline.value = backup.newline || 'lf'
+    // Restore loads the editor only; the on-disk document changes on save.
+    markDirty()
+    renderDocument()
+    setTimeout(() => { loadingFile = false }, 0)
+    backupSettingsVisible.value = false
+    status.value = '已载入备份，保存前不会修改原文件'
+  } catch (e: unknown) {
+    backupSettingsError.value = '载入备份失败：' + errorMessage(e)
+  } finally {
+    restoringBackupId.value = ''
+  }
 }
 
 function confirmSaveAsUtf8() {
@@ -1020,7 +1974,7 @@ async function runSaveAsUtf8Remedy() {
   ).catch((error: unknown) => {
     if (!/cancelled/i.test(String(error))) {
       retryAs.value = true
-      saveError.value = String(error)
+      saveError.value = describeSaveError(error)
     }
     return { saved: false, path: null }
   }).finally(() => { saving.value = false })
@@ -1091,8 +2045,9 @@ function onPreviewClick(e: MouseEvent) {
     const code = pre?.querySelector('code')
     if (code) {
       // Plan todo 20(a): navigator.clipboard is the ONLY clipboard path — no
-      // bridge fallback (the 20-symbol export set is frozen). A missing API or
-      // a denied permission must surface "复制失败", never throw or fall back.
+      // bridge fallback (the fixed @bridge export set has no clipboard API).
+      // A missing API or a denied permission must surface "复制失败", never
+      // throw or fall back.
       try {
         navigator.clipboard
           .writeText(code.textContent || '')
@@ -1111,19 +2066,37 @@ function onPreviewClick(e: MouseEvent) {
     }
     return
   }
-  // (2) Image → lightbox. Read the clicked node's src directly (works for
-  // data:/https: alike, no cache lookup). Skip lazy placeholders or empty
-  // src so a 1×1 transparent placeholder never opens a blank lightbox.
+  // (2) Formula → math viewer (v0.4.0 P1-02). Ignore clicks made while
+  // selecting text so copying formula text does not pop the overlay.
+  const mathEl = target.closest<HTMLElement>('.md-math')
+  if (mathEl) {
+    const sel = window.getSelection()
+    if (sel && !sel.isCollapsed && sel.rangeCount) {
+      try {
+        if (sel.getRangeAt(0).intersectsNode(mathEl)) return
+      } catch {
+        /* ignore detached selection */
+      }
+    }
+    e.preventDefault()
+    openMathViewer(mathEl)
+    return
+  }
+  // (3) Image → gallery viewer. Read the clicked node's src directly; skip
+  // lazy placeholders or empty src so a 1×1 placeholder never opens blank.
   const img = target.closest('img')
   if (img) {
     if (img.dataset.lazy || !img.getAttribute('src')) return
     e.preventDefault()
-    openLightbox(img)
+    openGalleryForImage(img)
     return
   }
-  // (3) Links.
+  // (4) Links.
   const a = target.closest('a')
-  if (!a) return
+  if (!a) {
+    handleImmersiveTap(e)
+    return
+  }
   const href = a.getAttribute('href')
   if (!href) return
   if (href.startsWith('#')) {
@@ -1167,208 +2140,226 @@ function onPreviewClick(e: MouseEvent) {
   }
 }
 
-// ---- lightbox (zoom / pan / original view) ----
-function lightboxViewSize() {
-  return { width: window.innerWidth, height: window.innerHeight }
-}
-
-function lightboxImageStyle() {
-  const s = lightboxState.value
-  return { transform: `translate(${s.x}px, ${s.y}px) scale(${s.zoom})` }
-}
-
-const lightboxPct = computed(() => {
-  const base = lightboxBase.value.width
-  const natural = lightboxNatural.value.width
-  const zoom = lightboxState.value.zoom
-  if (!base || !natural) return Math.round(zoom * 100)
-  return Math.round(((zoom * base) / natural) * 100)
-})
-
-function measureLightboxImage() {
-  const img = lightboxImgEl.value
-  if (!img) return
-  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-    lightboxNatural.value = { width: img.naturalWidth, height: img.naturalHeight }
+// ---- math viewer (v0.4.0 P1-02) ----
+function openMathViewer(el: HTMLElement) {
+  const rawSource = decodeMathSource(el.dataset.mathSrc)
+  const error = decodeMathSource(el.dataset.mathError)
+  const line = parseInt(el.dataset.mathLine || '0', 10) || 0
+  let occurrence = 0
+  for (const prior of Array.from(previewEl.value?.querySelectorAll<HTMLElement>('.md-math') ?? [])) {
+    if (prior === el) break
+    if (prior.dataset.mathLine === el.dataset.mathLine && prior.dataset.mathSrc === el.dataset.mathSrc) occurrence++
   }
-  const rect = img.getBoundingClientRect()
-  const zoom = lightboxState.value.zoom || 1
-  if (rect.width > 0 && rect.height > 0) {
-    lightboxBase.value = { width: rect.width / zoom, height: rect.height / zoom }
+  mathViewer.value = {
+    occurrence,
+    source: rawSource,
+    html: error ? '' : el.innerHTML,
+    error,
+    line,
   }
 }
 
-function onLightboxImgLoad() {
-  measureLightboxImage()
-  // Clamp any pending pan/zoom to the measured image box.
-  lightboxState.value = clampLightboxState(
-    lightboxState.value,
-    lightboxBase.value,
-    lightboxViewSize(),
-  )
+function closeMathViewer() {
+  mathViewer.value = null
 }
 
-function openLightbox(img: HTMLImageElement) {
-  // Record the original document position implicitly: the overlay is fixed and
-  // never scrolls the preview, so closing restores the same reading position.
-  lightboxSrc.value = img.src
-  lightboxState.value = { zoom: 1, x: 0, y: 0 }
-  lightboxBase.value = { width: 0, height: 0 }
-  lightboxNatural.value = {
-    width: img.naturalWidth || 0,
-    height: img.naturalHeight || 0,
+function locateMathViewer(payload: { source: string; line: number }) {
+  const loc = locateMathSource(source.value, payload.source, payload.line, mathViewer.value?.occurrence)
+  const message = loc.exact
+    ? `已定位到公式源码（第 ${loc.line} 行）`
+    : `已定位到公式所在行（第 ${loc.line} 行）`
+  mathViewer.value = null
+  const showEditor = () => {
+    if (viewMode.value !== 'edit') setViewMode('edit')
+    nextTick(() => {
+      const view = editorView
+      if (!view) return
+      const max = view.state.doc.length
+      const from = Math.min(max, Math.max(0, loc.from))
+      const to = Math.min(max, Math.max(from, loc.to))
+      view.focus()
+      view.dispatch({
+        selection: { anchor: from, head: to },
+        effects: EditorView.scrollIntoView(from, { y: 'center' }),
+      })
+      status.value = message
+    })
   }
-  lightboxPointers = new Map()
-  lightboxDrag = null
-  lightboxPinch = null
-  lightboxLastTap = { t: 0, x: 0, y: 0 }
-  lightboxVisible.value = true
-  nextTick(measureLightboxImage)
+  if (immersive.value) void exitImmersive().then(showEditor)
+  else showEditor()
 }
 
-function closeLightbox() {
-  lightboxVisible.value = false
-  lightboxSrc.value = ''
-  lightboxState.value = { zoom: 1, x: 0, y: 0 }
-  lightboxPointers = new Map()
-  lightboxDrag = null
-  lightboxPinch = null
-}
-
-function zoomLightboxBy(factor: number) {
-  const base = lightboxBase.value
-  if (!base.width) return
-  const view = lightboxViewSize()
-  lightboxState.value = zoomLightboxAt(
-    lightboxState.value,
-    clampLightboxZoom(lightboxState.value.zoom * factor),
-    { x: view.width / 2, y: view.height / 2 },
-    base,
-    view,
-  )
-}
-
-function resetLightbox() {
-  lightboxState.value = { zoom: 1, x: 0, y: 0 }
-}
-
-function viewLightboxOriginal() {
-  const base = lightboxBase.value
-  const natural = lightboxNatural.value
-  if (!base.width || !natural.width) return
-  const view = lightboxViewSize()
-  lightboxState.value = zoomLightboxAt(
-    lightboxState.value,
-    originalLightboxZoom(natural, base),
-    { x: view.width / 2, y: view.height / 2 },
-    base,
-    view,
-  )
-}
-
-function onLightboxWheel(e: WheelEvent) {
-  const base = lightboxBase.value
-  if (!base.width) return
-  const view = lightboxViewSize()
-  lightboxState.value = zoomLightboxAt(
-    lightboxState.value,
-    lightboxState.value.zoom * wheelZoomFactor(e.deltaY),
-    { x: e.clientX, y: e.clientY },
-    base,
-    view,
-  )
-}
-
-function onLightboxDblClick(e: MouseEvent) {
-  // Touch double-tap is detected in pointerup; ignore the synthetic dblclick
-  // WebView may emit right after it.
-  if (Date.now() - lightboxTouchHandledAt < 500) return
-  const base = lightboxBase.value
-  if (!base.width) return
-  lightboxState.value = toggleLightboxZoom(
-    lightboxState.value,
-    { x: e.clientX, y: e.clientY },
-    base,
-    lightboxViewSize(),
-  )
-}
-
-function onLightboxPointerDown(e: PointerEvent) {
-  if (e.pointerType === 'mouse' && e.button !== 0) return
-  try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId) } catch { /* ignore */ }
-  lightboxPointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-  if (lightboxPointers.size === 1) {
-    lightboxDrag = { x: e.clientX, y: e.clientY, state: { ...lightboxState.value } }
-    lightboxPinch = null
-  } else if (lightboxPointers.size === 2) {
-    const pts = [...lightboxPointers.values()]
-    lightboxPinch = {
-      dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
-      state: { ...lightboxState.value },
-      mid: { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 },
-    }
-    lightboxDrag = null
+// ---- image gallery viewer (v0.4.0 P1-03) ----
+function galleryItemFromImg(img: HTMLImageElement): GalleryItem | null {
+  const raw = img.dataset.origSrc || img.dataset.lazySrc || img.getAttribute('src') || ''
+  if (!raw || raw.startsWith('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA')) {
+    return null
   }
+  const local = isLocalImageSrc(raw)
+  const key = filePath.value + '|' + raw
+  const size = local ? imageSizes.get(key) ?? null : null
+  return { src: raw, alt: img.getAttribute('alt') || '', local, size }
 }
 
-function onLightboxPointerMove(e: PointerEvent) {
-  if (!lightboxPointers.has(e.pointerId)) return
-  lightboxPointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-  const base = lightboxBase.value
-  if (!base.width) return
-  const view = lightboxViewSize()
-  if (lightboxPointers.size >= 2 && lightboxPinch) {
-    const pts = [...lightboxPointers.values()]
-    const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
-    if (lightboxPinch.dist <= 0) return
-    lightboxState.value = zoomLightboxAt(
-      lightboxPinch.state,
-      lightboxPinch.state.zoom * (dist / lightboxPinch.dist),
-      lightboxPinch.mid,
-      base,
-      view,
-    )
-  } else if (lightboxPointers.size === 1 && lightboxDrag) {
-    lightboxState.value = panLightboxBy(
-      lightboxDrag.state,
-      e.clientX - lightboxDrag.x,
-      e.clientY - lightboxDrag.y,
-      base,
-      view,
-    )
+function openGalleryForImage(img: HTMLImageElement) {
+  const root = previewEl.value
+  if (!root) return
+  const imgs = Array.from(root.querySelectorAll<HTMLImageElement>('img'))
+  const items: GalleryItem[] = []
+  let clickedIndex = -1
+  for (const el of imgs) {
+    const item = galleryItemFromImg(el)
+    if (!item) continue
+    if (el === img) clickedIndex = items.length
+    items.push(item)
   }
+  if (!items.length) return
+  if (clickedIndex < 0) clickedIndex = 0
+  galleryItems.value = items
+  galleryIndex.value = clickedIndex
+  galleryVisible.value = true
+  void loadGalleryIndex(clickedIndex)
 }
 
-function onLightboxPointerUp(e: PointerEvent) {
-  lightboxPointers.delete(e.pointerId)
-  if (lightboxPointers.size === 0) {
-    if (e.pointerType !== 'mouse') {
-      const now = Date.now()
-      if (
-        now - lightboxLastTap.t < 320 &&
-        Math.hypot(e.clientX - lightboxLastTap.x, e.clientY - lightboxLastTap.y) < 30
-      ) {
-        const base = lightboxBase.value
-        if (base.width) {
-          lightboxState.value = toggleLightboxZoom(
-            lightboxState.value,
-            { x: e.clientX, y: e.clientY },
-            base,
-            lightboxViewSize(),
-          )
+function galleryFailureReason(message: string): string {
+  const hint = imageStatusHint(message)
+  if (hint) return hint
+  return classifyImageFailure(message).label
+}
+
+async function loadGalleryIndex(index: number, force = false) {
+  const item = galleryItems.value[index]
+  if (!item) return
+  const gen = ++galleryGen
+  galleryError.value = ''
+  galleryUrl.value = ''
+  if (!item.local) {
+    galleryLoading.value = false
+    galleryUrl.value = item.src
+    return
+  }
+  const key = filePath.value + '|' + item.src
+  if (!force) {
+    const cached = imageCache.get(key)
+    if (cached !== undefined) {
+      if (cached) {
+        const size = imageSizes.get(key)
+        if (typeof size === 'number' && item.size == null) {
+          galleryItems.value = galleryItems.value.map((it, i) => (i === index ? { ...it, size } : it))
         }
-        lightboxTouchHandledAt = now
-        lightboxLastTap = { t: 0, x: 0, y: 0 }
+        galleryUrl.value = cached
+        galleryLoading.value = false
       } else {
-        lightboxLastTap = { t: now, x: e.clientX, y: e.clientY }
+        galleryError.value = galleryFailureReason(imageFailures.get(key) || 'image-load-failed')
+        galleryLoading.value = false
       }
+      return
     }
-    lightboxDrag = null
-    lightboxPinch = null
-  } else if (lightboxPointers.size === 1) {
-    const p = [...lightboxPointers.values()][0]
-    lightboxDrag = { x: p.x, y: p.y, state: { ...lightboxState.value } }
-    lightboxPinch = null
+  }
+  galleryLoading.value = true
+  try {
+    const r: ImageDataLike | null = await LoadImageForSrc(item.src, filePath.value, imageRoot.value || '')
+    if (gen !== galleryGen) return
+    let url = ''
+    if (r?.url) url = r.url
+    else if (r?.b64) url = `data:${r.mime};base64,${r.b64}`
+    if (!url) throw new Error('image-load-failed')
+    imageCache.set(key, url)
+    imageFailures.delete(key)
+    if (typeof r?.size === 'number' && Number.isFinite(r.size) && r.size > 0) {
+      imageSizes.set(key, r.size)
+      galleryItems.value = galleryItems.value.map((it, i) => (i === index ? { ...it, size: r.size } : it))
+    }
+    galleryUrl.value = url
+    galleryLoading.value = false
+  } catch (e: unknown) {
+    if (gen !== galleryGen) return
+    const message = errorMessage(e)
+    imageCache.set(key, '')
+    imageFailures.set(key, message)
+    galleryError.value = galleryFailureReason(message)
+    galleryLoading.value = false
+  }
+}
+
+function switchGallery(delta: number) {
+  const next = nextGalleryIndex(galleryIndex.value, galleryItems.value.length, delta)
+  if (next === galleryIndex.value) return
+  galleryIndex.value = next
+  void loadGalleryIndex(next)
+}
+
+function retryGallery() {
+  const index = galleryIndex.value
+  const item = galleryItems.value[index]
+  if (!item) return
+  if (item.local) {
+    const key = filePath.value + '|' + item.src
+    imageCache.delete(key)
+    imageFailures.delete(key)
+    imageInFlight.delete(key)
+  }
+  void loadGalleryIndex(index, true)
+}
+
+function closeGallery() {
+  galleryGen += 1
+  galleryVisible.value = false
+  galleryItems.value = []
+  galleryIndex.value = 0
+  galleryUrl.value = ''
+  galleryLoading.value = false
+  galleryError.value = ''
+}
+
+function describeImageActionFailure(message: string, action: 'save' | 'reveal'): string {
+  if (/image-permission|permission|denied|eacces|security/i.test(message)) {
+    return action === 'save' ? '图片另存失败：没有写入权限或授权已失效' : '无法打开所在目录：没有访问权限'
+  }
+  if (/image-missing|no such file|not found|enoent/i.test(message)) return '图片文件缺失或已被移动'
+  if (/image-too-large/i.test(message)) return '图片过大，无法完成该操作'
+  if (/image-save-unsupported/i.test(message)) return '仅支持另存本地图片'
+  if (/image-save-failed/i.test(message)) return '图片另存失败：无法写入目标文件'
+  if (/image-reveal-unsupported/i.test(message)) return '仅 Windows 支持打开图片所在目录'
+  if (/image-reveal-failed/i.test(message)) return '无法打开文件管理器'
+  if (/image-unsupported-format/i.test(message)) return '不支持的图片格式'
+  return action === 'save' ? `图片另存失败：${message}` : `无法打开所在目录：${message}`
+}
+
+async function saveGalleryImage() {
+  const item = galleryItems.value[galleryIndex.value]
+  if (!item) return
+  if (!item.local) {
+    status.value = '仅支持另存本地图片'
+    return
+  }
+  try {
+    const dest = await SaveImageAs(
+      item.src,
+      filePath.value,
+      imageRoot.value || '',
+      imageSaveName(item.src, galleryIndex.value),
+    )
+    status.value = dest ? `已另存图片：${baseName(dest)}` : '已取消另存图片'
+  } catch (e: unknown) {
+    const message = errorMessage(e)
+    if (/cancelled/i.test(message)) status.value = '已取消另存图片'
+    else status.value = describeImageActionFailure(message, 'save')
+  }
+}
+
+async function revealGalleryImage() {
+  const item = galleryItems.value[galleryIndex.value]
+  if (!item) return
+  if (!item.local) {
+    status.value = '仅支持打开本地图片所在目录'
+    return
+  }
+  try {
+    await RevealImage(item.src, filePath.value, imageRoot.value || '')
+    status.value = '已打开图片所在目录'
+  } catch (e: unknown) {
+    status.value = describeImageActionFailure(errorMessage(e), 'reveal')
   }
 }
 
@@ -1418,40 +2409,38 @@ function updatePreviewDom(rendered: RenderedMarkdown, forceFull: boolean) {
   if ('html' in rendered) {
     // Raw-HTML documents keep the full sanitized path (full replace).
     root.innerHTML = rendered.html
-    previewBlockSigs = []
-    previewBlockLines = []
+    previewBlocks = []
     pendingPreviewFullReplace = false
     return
   }
   const blocks = expandBlockStrings(rendered.blocks)
-  const newSigs = blocks.map(blockSignature)
-  const newLines = blocks.map(blockLine)
-  const oldNodes = Array.from(root.children)
-  const canPatch =
-    !forceFull && oldNodes.length === previewBlockSigs.length && previewBlockSigs.length > 0
-  if (!canPatch) {
+  const oldBlocks = previewBlocks
+  const oldNodes = forceFull ? [] : Array.from(root.children)
+  const oldLen = oldBlocks.length
+  const newLen = blocks.length
+  if (forceFull || !oldLen || oldNodes.length !== oldLen) {
     root.innerHTML = blocks.join('')
-    previewBlockSigs = newSigs
-    previewBlockLines = newLines
+    previewBlocks = blocks
     pendingPreviewFullReplace = false
     return
   }
-  const oldSigs = previewBlockSigs
-  const oldLines = previewBlockLines
-  const oldLen = oldSigs.length
-  const newLen = newSigs.length
+  // Most retained blocks are byte-identical. Only normalize line attributes
+  // when a block has actually moved after an insertion or deletion.
+  const sameBlock = (oi: number, ni: number) =>
+    oldBlocks[oi] === blocks[ni] || blockSignature(oldBlocks[oi]) === blockSignature(blocks[ni])
   let prefix = 0
-  while (prefix < oldLen && prefix < newLen && oldSigs[prefix] === newSigs[prefix]) prefix++
+  while (prefix < oldLen && prefix < newLen && sameBlock(prefix, prefix)) prefix++
   let suffix = 0
   while (
     suffix < oldLen - prefix &&
     suffix < newLen - prefix &&
-    oldSigs[oldLen - 1 - suffix] === newSigs[newLen - 1 - suffix]
+    sameBlock(oldLen - 1 - suffix, newLen - 1 - suffix)
   ) suffix++
   const shiftKept = (oi: number, ni: number) => {
-    if (oldLines[oi] > 0 && newLines[ni] > 0 && oldLines[oi] !== newLines[ni]) {
-      shiftSourceLines(oldNodes[oi], newLines[ni] - oldLines[oi])
-    }
+    if (oldBlocks[oi] === blocks[ni]) return
+    const from = blockLine(oldBlocks[oi])
+    const to = blockLine(blocks[ni])
+    if (from && to && from !== to) shiftSourceLines(oldNodes[oi], to - from)
   }
   for (let i = 0; i < prefix; i++) shiftKept(i, i)
   for (let k = 0; k < suffix; k++) shiftKept(oldLen - 1 - k, newLen - 1 - k)
@@ -1470,8 +2459,7 @@ function updatePreviewDom(rendered: RenderedMarkdown, forceFull: boolean) {
     }
     root.insertBefore(frag, refNode && refNode.parentNode === root ? refNode : null)
   }
-  previewBlockSigs = newSigs
-  previewBlockLines = newLines
+  previewBlocks = blocks
   pendingPreviewFullReplace = false
 }
 
@@ -1506,6 +2494,7 @@ function commitRenderedPreview(rendered: RenderedMarkdown, previousScroll: numbe
         el.scrollTop = previousScroll
         if (viewMode.value !== 'edit') rememberReadingPosition(el)
       }
+      syncPreviewMetrics()
     }
     // Order matters: mermaid replaces <pre> blocks, so it MUST run (awaited)
     // before copy buttons are injected, and both before images resolve.
@@ -1514,12 +2503,17 @@ function commitRenderedPreview(rendered: RenderedMarkdown, previousScroll: numbe
       injectCopyButtons()
       resolveImages()
     })()
-    if (findVisible.value && findText.value) {
-      applyFindHighlights()
-      const marks = previewEl.value?.querySelectorAll('mark.find-hit')
-      marks?.forEach((m, i) => m.classList.toggle('find-current', i === matchIndex.value))
-    }
+    refreshSearchAfterRender()
   })
+}
+
+function refreshSearchAfterRender() {
+  if (!findVisible.value || !findText.value) return
+  if (findScopeMode.value === 'rendered') {
+    void recomputeSearch(false)
+  } else if (viewMode.value === 'split') {
+    applySplitPreviewHighlights()
+  }
 }
 
 function renderError(e: unknown) {
@@ -1551,7 +2545,7 @@ function render() {
 function ensureRenderWorker(): Worker | null {
   if (renderWorker) return renderWorker
   try {
-    renderWorker = new Worker(new URL('./lib/markdown.worker.ts', import.meta.url), {
+    renderWorker = new Worker(markdownWorkerUrl, {
       type: 'module',
     })
     renderWorker.onmessage = (ev: MessageEvent) => onRenderWorkerMessage(ev.data)
@@ -1595,7 +2589,7 @@ function queueWorkerParse(sourceText: string) {
       renderTimer = null
       previewDue = true
       if (previewStale && viewMode.value !== 'edit') render()
-    }, 200)
+    }, previewDelayMs)
     return
   }
   if (workerBusy) {
@@ -1796,9 +2790,11 @@ function injectCopyButtons() {
 }
 
 function computeStats(s: string) {
-  const cjkRe = /[一-鿿ぁ-ヿ가-힯]/g
-  const cjk = (s.match(cjkRe) || []).length
-  const words = cjk + (s.replace(cjkRe, ' ').match(/[A-Za-z0-9_]+/g) || []).length
+  // Count individual CJK characters and runs of ASCII word characters without
+  // materialising a match array and a second copy of the entire document.
+  const word = /[一-鿿ぁ-ヿ가-힯]|[A-Za-z0-9_]+/g
+  let words = 0
+  while (word.test(s)) words++
   stats.value = { words, chars: s.length }
 }
 
@@ -1937,6 +2933,9 @@ async function hydrateImage(img: HTMLImageElement) {
       try {
         const r: ImageDataLike = await LoadImageForSrc(src, filePath.value, imageRoot.value || '')
         if (gen !== imageGeneration) return // stale: never write the cache
+        if (typeof r?.size === 'number' && Number.isFinite(r.size) && r.size > 0) {
+          imageSizes.set(key, r.size)
+        }
         // Android returns a token URL the WebView streams; desktop returns base64.
         imageFailures.delete(key)
         if (r.url) {
@@ -2098,6 +3097,7 @@ function scrollPreviewToLine(line: number) {
   const pvRect = pv.getBoundingClientRect()
   const tRect = target.getBoundingClientRect()
   pv.scrollTop += tRect.top - pvRect.top - 8
+  syncPreviewMetrics()
 }
 
 // Highlight the outline entry that contains the given 1-indexed source line,
@@ -2166,8 +3166,7 @@ function restoreReadingAnchor(pv: HTMLElement, anchor: ReadingAnchor) {
   const pvRect = pv.getBoundingClientRect()
   const rect = block.getBoundingClientRect()
   pv.scrollTop += rect.top - pvRect.top + rect.height * anchor.fraction
-  const max = pv.scrollHeight - pv.clientHeight
-  progressPct.value = max > 0 ? Math.min(100, Math.max(0, (pv.scrollTop / max) * 100)) : 0
+  syncPreviewMetrics()
 }
 
 function restoreReadingPosition() {
@@ -2240,30 +3239,41 @@ function prepareReadingPositionFor(newPath: string) {
   pendingScrollReset = !saved
 }
 
+function currentPreviewSourceLine(pv: HTMLElement): number {
+  const children = pv.children
+  if (!children.length) return 1
+  const top = pv.getBoundingClientRect().top + 12
+  let lo = 0
+  let hi = children.length
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1
+    if (children[mid].getBoundingClientRect().top <= top) lo = mid
+    else hi = mid
+  }
+  for (let i = lo; i >= 0; i--) {
+    const line = parseInt((children[i] as HTMLElement).dataset?.sourceLine || '0', 10)
+    if (line > 0) return line
+  }
+  for (let i = lo + 1; i < children.length; i++) {
+    const line = parseInt((children[i] as HTMLElement).dataset?.sourceLine || '0', 10)
+    if (line > 0) return line
+  }
+  return 1
+}
+
 function onPreviewScroll() {
-  // Progress bar first, BEFORE any guard (METIS#4): in preview-only mode the
-  // split-sync guards below would return early and the bar would freeze.
+  // Metrics + reading position first, BEFORE any guard: in preview-only mode
+  // the split-sync guards below would otherwise return early and freeze both.
   const pvProgress = previewEl.value
-  if (pvProgress) {
-    if (viewMode.value !== 'edit') rememberReadingPosition(pvProgress)
-    const max = pvProgress.scrollHeight - pvProgress.clientHeight
-    progressPct.value = max > 0 ? Math.min(100, (pvProgress.scrollTop / max) * 100) : 0
-  }
-  if (viewMode.value !== 'split' && !outlineVisible.value) return
-  if (Date.now() < scrollLockUntil) return
-  const view = editorView
-  const pv = previewEl.value
-  if (!view || !pv) return
-  const pvRect = pv.getBoundingClientRect()
-  const blocks = pv.querySelectorAll<HTMLElement>('[data-source-line]')
-  let line = 1
-  for (const b of Array.from(blocks)) {
-    const r = b.getBoundingClientRect()
-    if (r.top - pvRect.top <= 12) line = parseInt(b.dataset.sourceLine || '1', 10) || 1
-    else break
-  }
+  if (!pvProgress) return
+  if (viewMode.value !== 'edit') rememberReadingPosition(pvProgress)
+  syncPreviewMetrics()
+  const line = currentPreviewSourceLine(pvProgress)
   updateActiveOutline(line)
   if (viewMode.value !== 'split') return
+  if (Date.now() < scrollLockUntil) return
+  const view = editorView
+  if (!view) return
   scrollLockUntil = Date.now() + 60
   const pos = view.state.doc.line(Math.min(line, view.state.doc.lines)).from
   view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 0 }) })
@@ -2361,13 +3371,29 @@ watch(source, () => {
       renderTimer = null
       previewDue = true
       tryCommitWorkerResult()
-    }, 200)
+    }, previewDelayMs)
     queueWorkerParse(source.value)
   }
+  if (findVisible.value && findScopeMode.value === 'source') void recomputeSearch(false)
 })
 
 function onKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return
+  if (pdfSession.value || exportFailuresVisible.value) {
+    if (e.key === 'Escape') dismissPanel(e)
+    return
+  }
+  if (galleryVisible.value && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    e.preventDefault()
+    switchGallery(e.key === 'ArrowRight' ? 1 : -1)
+    return
+  }
   const k = e.key.toLowerCase()
+  if (e.key === 'F11') {
+    e.preventDefault()
+    toggleImmersive()
+    return
+  }
   if (e.ctrlKey && !e.altKey) {
     if (k === 's' && e.shiftKey) {
       e.preventDefault()
@@ -2386,14 +3412,22 @@ function onKeydown(e: KeyboardEvent) {
     }
     if (k === 'f') {
       e.preventDefault()
-      openFind()
+      openFind(false)
+      return
+    }
+    if (k === 'h') {
+      e.preventDefault()
+      openFind(true)
       return
     }
   }
   if (k === 'f3') {
     e.preventDefault()
-    if (!findVisible.value) openFind()
-    else findNext(e.shiftKey)
+    if (!findVisible.value) openFind(false)
+    else {
+      findNext(e.shiftKey)
+      if (viewMode.value === 'edit' && findMatches.value.length) editorView?.focus()
+    }
     return
   }
   if (k === 'escape') dismissPanel(e)
@@ -2401,16 +3435,30 @@ function onKeydown(e: KeyboardEvent) {
 
 // Esc and the Android system back action dismiss one layer, topmost first.
 function dismissPanel(event: Event) {
-  if (lightboxVisible.value) closeLightbox()
+  if (exportFailuresVisible.value) {
+    resolveExportFailures(false)
+    event.preventDefault()
+    return
+  }
+  if (pdfSession.value) {
+    closePdfDialog()
+    event.preventDefault()
+    return
+  }
+  if (mathViewer.value) closeMathViewer()
+  else if (galleryVisible.value) closeGallery()
   else if (readingSettingsVisible.value) readingSettingsVisible.value = false
+  else if (backupSettingsVisible.value) backupSettingsVisible.value = false
+  else if (conflictVisible.value) cancelConflict()
   else if (draftRecoverVisible.value) rejectRecoverDraft()
   else if (saveAsUtf8ConfirmVisible.value) saveAsUtf8ConfirmVisible.value = false
   else if (switchConfirmVisible.value) cancelSwitch()
   else if (fileChangedVisible.value) fileChangedVisible.value = false
   else if (exitConfirmVisible.value) exitConfirmVisible.value = false
-  else if (isPhone.value && outlineVisible.value) outlineVisible.value = false
+  else if ((isPhone.value || immersive.value) && outlineVisible.value) outlineVisible.value = false
   else if (menu.value) closeMenu()
   else if (findVisible.value) closeFind()
+  else if (immersive.value) void exitImmersive()
   else return
   event.preventDefault()
 }
@@ -2432,6 +3480,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('mdview:back', dismissPanel)
   window.addEventListener('pagehide', flushReadingOnPageHide)
+  window.addEventListener('mousemove', onImmersiveMouseMove)
   document.addEventListener('visibilitychange', flushReadingOnVisibility)
   if (systemDarkQuery) {
     systemThemeListener = (e: MediaQueryListEvent) => {
@@ -2457,15 +3506,33 @@ onMounted(async () => {
   registerBridgeEvents(EventsOn, {
     confirmExit: () => { exitConfirmVisible.value = true },
     openPath: (p) => { if (p) requestSwitch(() => { void loadPath(p) }) },
-    fileChanged: () => {
+    fileChanged: async () => {
       if (loadingFile || !filePath.value) return
-      if (!dirty.value) {
-        // Not modified locally — follow the disk silently.
-        void loadPath(filePath.value).then(ok => {
-          if (ok) status.value = '文件已在磁盘上更新，已重新加载'
-        })
-      } else {
+      const path = filePath.value
+      const generation = imageGeneration
+      const baseline = baselineSha
+      const stale = () => generation !== imageGeneration || path !== filePath.value || baseline !== baselineSha
+      // Returning from a SAF picker emits a refresh even when the source
+      // is unchanged. Reloading would invalidate an export awaiting access.
+      if (path.startsWith('content://') && baseline) {
+        const state = await GetFileState(path).catch(() => null)
+        if (stale() || (state?.exists && state.sha256 === baseline)) return
+      }
+      if (dirty.value) {
         fileChangedVisible.value = true
+        return
+      }
+      try {
+        const file = await ReadFileAt(path)
+        if (stale()) return
+        if (dirty.value) {
+          fileChangedVisible.value = true
+          return
+        }
+        applyLoaded(file)
+        status.value = '文件已在磁盘上更新，已重新加载'
+      } catch (error) {
+        if (!stale()) status.value = String(error)
       }
     },
     imeHeight: (cssValue) => {
@@ -2521,7 +3588,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('mdview:back', dismissPanel)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('pagehide', flushReadingOnPageHide)
+  window.removeEventListener('mousemove', onImmersiveMouseMove)
   document.removeEventListener('visibilitychange', flushReadingOnVisibility)
+  closeGallery()
+  closeMathViewer()
   if (systemDarkQuery && systemThemeListener) {
     systemDarkQuery.removeEventListener('change', systemThemeListener)
   }
@@ -2544,7 +3614,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app" :class="{ dark: theme === 'dark' }" :style="readingStyle">
+  <div class="app" :data-theme="themeMode" :class="{ dark: theme === 'dark', immersive, 'chrome-visible': chromeVisible }" :style="readingStyle">
     <div v-if="updateTipVisible" class="update-tip" @click="openUpdateUrl">
       <span>{{ updateTipText }}</span>
       <button class="update-tip-close" title="关闭" @click.stop="dismissUpdateTip">✕</button>
@@ -2564,7 +3634,7 @@ onBeforeUnmount(() => {
         <button v-if="!readonly" class="wide" :disabled="saving" title="另存为 (Ctrl+Shift+S)" @click="saveAs">
           <ToolbarIcon name="saveAs"/>另存为
         </button>
-        <button :aria-pressed="findVisible" title="查找 (Ctrl+F)" @click="openFind"><ToolbarIcon name="find"/>查找</button>
+        <button :aria-pressed="findVisible" title="查找 (Ctrl+F)" @click="openFind()"><ToolbarIcon name="find"/>查找</button>
       </div>
       <div class="seg" role="group" aria-label="视图">
         <button :aria-pressed="viewMode === 'edit'" @click="setViewMode('edit')"><ToolbarIcon name="edit"/>编辑</button>
@@ -2605,25 +3675,51 @@ onBeforeUnmount(() => {
             <ToolbarIcon name="light"/>跟随系统主题
           </button>
           <button @click="openReadingSettings"><ToolbarIcon name="preview"/>阅读设置</button>
+          <button v-if="!immersive" @click="enterImmersiveFromMenu"><ToolbarIcon name="preview"/>沉浸阅读</button>
+          <button v-else @click="exitImmersiveFromMenu"><ToolbarIcon name="preview"/>退出沉浸阅读</button>
+          <button :disabled="exportBusy" @click="startHtmlExport"><ToolbarIcon name="export"/>导出 HTML</button>
+          <button :disabled="exportBusy" @click="startZipExport"><ToolbarIcon name="export"/>打包 ZIP</button>
+          <button :disabled="exportBusy" @click="startPdfExport"><ToolbarIcon name="export"/>导出 PDF</button>
+          <button @click="openBackupSettings"><ToolbarIcon name="save"/>备份与恢复</button>
           <button :disabled="checkingUpdate" @click="manualCheckUpdate">
             <ToolbarIcon name="update"/>{{ checkingUpdate ? '检查中…' : '检查更新' }}
           </button>
           <div v-if="isPhone" class="menu-caption stats">{{ stats.words }} 字 · {{ stats.chars }} 字符 · {{ fileNewline.toUpperCase() }}</div>
         </template>
       </div>
-      <div v-if="viewMode !== 'edit'" class="progress-track">
+      <div v-if="viewMode !== 'edit' && immersivePrefs.showProgressBar" class="progress-track">
         <div class="progress-bar" :style="{ width: progressPct + '%' }"></div>
       </div>
     </nav>
-    <div v-if="findVisible" class="findbar" role="search">
-      <input ref="findInputEl" v-model="findText" placeholder="查找..." aria-label="查找内容"
-        spellcheck="false" @keydown.enter.prevent="findNext($event.shiftKey)"/>
-      <span class="find-count" aria-live="polite">
-        {{ findText ? (matchPositions.length ? (findCapped ? '500+' : (matchIndex + 1) + '/' + matchPositions.length) : '无结果') : '' }}
-      </span>
-      <button title="上一个 (Shift+F3)" aria-label="上一个" @click="findNext(true)"><ToolbarIcon name="up"/></button>
-      <button title="下一个 (F3 / Enter)" aria-label="下一个" @click="findNext(false)"><ToolbarIcon name="down"/></button>
-      <button title="关闭 (Esc)" aria-label="关闭查找" @click="closeFind"><ToolbarIcon name="close"/></button>
+    <div v-if="immersive && immersivePrefs.showProgressBar" class="immersive-progress" aria-hidden="true">
+      <div class="progress-bar" :style="{ width: readingMetrics.percent + '%' }"></div>
+    </div>
+    <div v-if="findVisible" class="findbar" :class="{ expanded: replaceOpen }" role="search">
+      <div class="find-row">
+        <input ref="findInputEl" v-model="findText" placeholder="查找..." aria-label="查找内容"
+          spellcheck="false" @keydown="onFindInputEnter"/>
+        <span class="find-count" aria-live="polite">{{ findCountLabel }}</span>
+        <button type="button" class="find-opt" :aria-pressed="findCaseSensitive" title="区分大小写" aria-label="区分大小写"
+          @click="toggleFindOption('case')">Aa</button>
+        <button type="button" class="find-opt" :aria-pressed="findRegex" title="正则表达式" aria-label="正则表达式"
+          @click="toggleFindOption('regex')">.*</button>
+        <button type="button" class="find-opt find-expand" :aria-pressed="replaceOpen" title="替换 (Ctrl+H)" aria-label="展开替换"
+          @click="toggleReplaceOpen">替换</button>
+        <button type="button" title="上一个 (Shift+Enter)" aria-label="上一个" @click="findNext(true)"><ToolbarIcon name="up"/></button>
+        <button type="button" title="下一个 (Enter)" aria-label="下一个" @click="findNext(false)"><ToolbarIcon name="down"/></button>
+        <button type="button" title="关闭 (Esc)" aria-label="关闭查找" @click="closeFind"><ToolbarIcon name="close"/></button>
+      </div>
+      <div v-if="replaceOpen" class="replace-row">
+        <input ref="replaceInputEl" v-model="replaceText" placeholder="替换为..." aria-label="替换内容"
+          spellcheck="false" @keydown="onReplaceInputEnter"/>
+        <button type="button" :disabled="!replaceEnabled || !findMatches.length" @click="doReplaceOne">替换</button>
+        <button type="button" :disabled="!replaceEnabled || !findMatches.length || findCapped" @click="doReplaceAll">全部替换</button>
+      </div>
+      <div class="find-hint-row">
+        <span class="find-scope">{{ findScopeHint }}</span>
+        <span v-if="findError" class="find-error" role="alert">{{ findError }}</span>
+        <span v-else-if="findCapped" class="find-error" role="alert">匹配超过上限，请缩小查找范围后再全部替换</span>
+      </div>
     </div>
     <div class="main" :class="'mode-' + viewMode">
       <div class="editor" ref="editorHost"></div>
@@ -2632,6 +3728,7 @@ onBeforeUnmount(() => {
         ref="previewEl"
         @click="onPreviewClick"
         @scroll="onPreviewScroll"
+        @pointerdown="handlePreviewPointerDown"
       ></div>
       <!-- D3: on phones the outline is an overlay drawer (CSS turns the docked
            column into a fixed right-side drawer with a scrim); clicking an
@@ -2657,6 +3754,12 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+    </div>
+    <div v-if="immersive" class="reading-hud" role="status" aria-live="off">
+      <span class="reading-hud-chapter" :title="activeChapter || '正文'">{{ activeChapter || '正文' }}</span>
+      <span class="reading-hud-progress">{{ readingPercentDisplay }}%</span>
+      <span class="reading-hud-time">{{ readingMetrics.remainingLabel }}</span>
+      <button type="button" class="reading-hud-outline" aria-label="快速大纲" title="快速大纲" @click="toggleImmersiveOutline">大纲</button>
     </div>
     <footer class="statusline">
       <span class="path" :title="displayPath">
@@ -2720,19 +3823,96 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <div v-if="conflictVisible && conflictInfo" class="modal-mask">
+      <div class="modal conflict-modal" role="dialog" aria-modal="true" aria-label="文件外部变化">
+        <div class="modal-title">文件已在外部变化</div>
+        <div class="modal-body">
+          {{ conflictInfo.message }}。当前文档有未保存的修改，请选择处理方式：
+          取消将保留当前编辑；另存为不会修改外部文件；确认覆盖会写回当前内容。
+        </div>
+        <div class="modal-actions">
+          <button @click="conflictSaveAs">另存为</button>
+          <button @click="cancelConflict">取消</button>
+          <button class="danger" @click="overwriteConflict">确认覆盖</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="backupSettingsVisible" class="modal-mask" @click.self="backupSettingsVisible = false">
+      <div class="modal backup-dialog" role="dialog" aria-modal="true" aria-label="备份与恢复">
+        <div class="modal-title">备份与恢复</div>
+        <div class="modal-body backup-policy">
+          <label class="backup-toggle">
+            <input v-model="autoBackup" type="checkbox" />
+            <span>覆盖保存前自动备份原文</span>
+          </label>
+          <p>触发时机：覆盖保存前（含确认覆盖外部修改）自动保留磁盘上的当前原文；保存成功后更新。</p>
+          <p>保留策略：每个文档最多保留最近 {{ BACKUP_RETENTION }} 份，超出后自动删除最旧备份。关闭自动备份不影响未保存草稿的自动恢复。</p>
+        </div>
+        <div class="backup-section-title">当前文档的历史备份</div>
+        <div v-if="!filePath" class="backup-empty">当前文档尚未保存到文件，暂无备份。</div>
+        <div v-else-if="backupListLoading" class="backup-empty">正在读取备份…</div>
+        <div v-else-if="!backupList.length" class="backup-empty">当前文档暂无历史备份。</div>
+        <div v-else class="backup-list">
+          <div v-for="b in backupList" :key="b.id" class="backup-row">
+            <span class="backup-time">{{ formatTimestamp(b.createdAt) }}</span>
+            <span class="backup-size">{{ formatFileSize(b.size) }}</span>
+            <button type="button" :disabled="!!restoringBackupId" @click="restoreBackup(b)">
+              {{ restoringBackupId === b.id ? '载入中…' : '载入' }}
+            </button>
+          </div>
+        </div>
+        <div v-if="backupSettingsError" class="backup-error" role="alert">{{ backupSettingsError }}</div>
+        <div class="modal-actions">
+          <button type="button" @click="backupSettingsVisible = false">完成</button>
+        </div>
+      </div>
+    </div>
     <div v-if="draftRecoverVisible" class="modal-mask">
-      <div class="modal">
+      <div class="modal draft-recovery" role="dialog" aria-modal="true" aria-label="未保存的草稿">
         <div class="modal-title">未保存的草稿</div>
-        <div class="modal-body">检测到未保存的草稿：{{ draftRecoverInfo?.name }}，是否恢复？</div>
+        <div class="modal-body">
+          检测到 {{ draftRecoverItems.length }} 份未保存的草稿。恢复仅载入编辑器，保存前不会修改原文件。
+        </div>
+        <div class="draft-list" role="listbox" aria-label="草稿列表">
+          <button
+            v-for="item in draftRecoverItems"
+            :key="item.key"
+            type="button"
+            class="draft-item"
+            :class="{ selected: item.key === draftRecoverKey }"
+            :aria-selected="item.key === draftRecoverKey"
+            @click="draftRecoverKey = item.key"
+          >
+            <span class="draft-name">{{ item.name }}</span>
+            <span class="draft-time">{{ formatDraftTimestamp(item.modTime) }}</span>
+            <span class="draft-excerpt">{{ item.excerpt }}</span>
+          </button>
+        </div>
+        <div v-if="selectedDraft" class="draft-preview">
+          <div class="draft-preview-label">内容预览</div>
+          <pre>{{ selectedDraftPreview }}</pre>
+        </div>
         <div class="modal-actions">
           <button @click="confirmRecoverDraft">恢复</button>
+          <button @click="discardSelectedDraft">放弃</button>
           <button @click="rejectRecoverDraft">暂不</button>
         </div>
       </div>
     </div>
     <div v-if="readingSettingsVisible" class="modal-mask" @click.self="readingSettingsVisible = false">
       <div class="modal reading-settings" role="dialog" aria-modal="true" aria-label="阅读设置">
-        <div class="modal-title">阅读设置</div>
+        <div class="modal-title">设置中心</div>
+        <label class="setting-row">
+          <span>阅读主题</span>
+          <select v-model="themeMode" aria-label="阅读主题">
+            <option value="system">跟随系统</option>
+            <option value="light">经典白</option>
+            <option value="warm">暖纸</option>
+            <option value="green">浅绿</option>
+            <option value="dark">深灰</option>
+            <option value="black">纯黑</option>
+          </select>
+        </label>
         <label class="setting-row">
           <span>字体</span>
           <select v-model="readingSettings.font" aria-label="正文字体">
@@ -2760,39 +3940,80 @@ onBeforeUnmount(() => {
             :step="READING_LIMITS.width.step" />
           <span class="setting-value">{{ readingSettings.width }}px</span>
         </label>
+        <label class="setting-row setting-check">
+          <input v-model="immersivePrefs.showProgressBar" type="checkbox" aria-label="显示阅读进度条" />
+          <span>显示阅读进度条</span>
+        </label>
+        <label class="setting-row setting-check">
+          <input v-model="immersivePrefs.keepAwake" type="checkbox" aria-label="沉浸阅读时屏幕常亮" />
+          <span>沉浸阅读时屏幕常亮</span>
+        </label>
+        <label class="setting-row setting-check">
+          <input v-model="autoBackup" type="checkbox" aria-label="保存前自动备份" />
+          <span>保存前自动备份（保留最近 5 份）</span>
+        </label>
         <div class="modal-actions">
           <button type="button" @click="resetReadingSettings">恢复默认</button>
           <button type="button" @click="readingSettingsVisible = false">完成</button>
         </div>
       </div>
     </div>
-    <div v-if="lightboxVisible" class="img-lightbox" @click="closeLightbox" @wheel.prevent="onLightboxWheel">
-      <img
-        ref="lightboxImgEl"
-        class="img-lightbox-img"
-        :class="{ zoomed: lightboxState.zoom > 1 }"
-        :src="lightboxSrc"
-        :style="lightboxImageStyle()"
-        alt=""
-        draggable="false"
-        @load="onLightboxImgLoad"
-        @click.stop
-        @dblclick.prevent="onLightboxDblClick"
-        @dragstart.prevent
-        @pointerdown="onLightboxPointerDown"
-        @pointermove="onLightboxPointerMove"
-        @pointerup="onLightboxPointerUp"
-        @pointercancel="onLightboxPointerUp"
-      />
-      <div class="img-lightbox-bar" role="toolbar" aria-label="图片查看" @click.stop>
-        <button type="button" aria-label="缩小" title="缩小" @click="zoomLightboxBy(1 / 1.25)">−</button>
-        <span class="img-lightbox-pct" aria-live="polite">{{ lightboxPct }}%</span>
-        <button type="button" aria-label="放大" title="放大" @click="zoomLightboxBy(1.25)">＋</button>
-        <button type="button" @click="viewLightboxOriginal">原图</button>
-        <button type="button" @click="resetLightbox">适应</button>
-        <button type="button" aria-label="关闭图片" title="关闭 (Esc)" @click="closeLightbox">关闭</button>
+    <div v-if="exportFailuresVisible" class="modal-mask export-failures-mask">
+      <div class="modal export-failures" role="dialog" aria-modal="true" aria-label="部分图片无法导出">
+        <div class="modal-title">部分图片无法嵌入导出件</div>
+        <div class="modal-body">
+          以下图片无法包含在离线 HTML / PDF 中。继续导出时会用文字占位显示原因，不会请求网络或读取授权范围外的文件。
+        </div>
+        <ul class="export-failure-list">
+          <li v-for="f in exportFailures" :key="f.src" class="export-failure-item">
+            <span class="export-failure-src">{{ f.src }}</span>
+            <span class="export-failure-reason">{{ f.reason }}<template v-if="f.count > 1"> ×{{ f.count }}</template></span>
+          </li>
+        </ul>
+        <div class="modal-actions">
+          <button type="button" @click="resolveExportFailures(false)">取消导出</button>
+          <button type="button" @click="resolveExportFailures(true)">仍然导出</button>
+        </div>
       </div>
     </div>
+    <PdfExportDialog
+      v-if="pdfSession"
+      :title="pdfSession.title"
+      :source-name="pdfSession.sourceName"
+      :body-html="pdfSession.bodyHtml"
+      :base-css="pdfSession.baseCss"
+      :busy="pdfExporting"
+      :error="pdfExportError"
+      :notice="pdfExportNotice"
+      @close="closePdfDialog"
+      @change="pdfExportError = ''; pdfExportNotice = ''"
+      @export="savePdfExport"
+    />
+    <MathViewer
+      v-if="mathViewer"
+      :source="mathViewer.source"
+      :html="mathViewer.html"
+      :error="mathViewer.error"
+      :line="mathViewer.line"
+      @close="closeMathViewer"
+      @locate="locateMathViewer"
+    />
+    <ImageViewer
+      v-if="galleryVisible"
+      :items="galleryItems"
+      :index="galleryIndex"
+      :url="galleryUrl"
+      :loading="galleryLoading"
+      :error="galleryError"
+      :can-reveal="!isPhone"
+      @close="closeGallery"
+      @prev="switchGallery(-1)"
+      @next="switchGallery(1)"
+      @retry="retryGallery"
+      @notice="status = $event"
+      @save="saveGalleryImage"
+      @reveal="revealGalleryImage"
+    />
   </div>
 </template>
 
@@ -2816,6 +4037,8 @@ onBeforeUnmount(() => {
   --rule: #32b4a9;
   --danger: #ab302b;
   --input-bg: var(--bg);
+  --checker-a: #f4f6fa;
+  --checker-b: #dfe4ec;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -2825,7 +4048,7 @@ onBeforeUnmount(() => {
 }
 .app.dark {
   color-scheme: dark;
-  --bg: #141c2d;
+  --bg: #1e2024;
   --fg: #e7edf9;
   --muted: #b4c1d7;
   --faint: #98abc8;
@@ -2842,6 +4065,8 @@ onBeforeUnmount(() => {
   --tint: #193236;
   --rule: #53cbbc;
   --danger: #ffaaa2;
+  --checker-a: #3a4356;
+  --checker-b: #586379;
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
@@ -2872,7 +4097,7 @@ button svg, .status svg { flex: none; }
   border-bottom: 1px solid var(--border);
   font-size: 13px;
 }
-.file-actions, .view-actions, .seg, .toolbar button, .findbar, .findbar button, .status, .statusline, .path {
+.file-actions, .view-actions, .seg, .toolbar button, .findbar button, .find-row, .replace-row, .find-hint-row, .status, .statusline, .path {
   display: flex;
   align-items: center;
 }
@@ -2893,7 +4118,8 @@ button svg, .status svg { flex: none; }
 @media (hover: hover) {
   .toolbar button:enabled:hover, .findbar button:hover, .outline-item:hover { background: var(--hover); }
 }
-.toolbar button[aria-pressed="true"], .toolbar button[aria-expanded="true"] {
+.toolbar button[aria-pressed="true"], .toolbar button[aria-expanded="true"],
+.findbar button[aria-pressed="true"] {
   background: var(--accent);
   color: var(--accent-border);
   font-weight: 600;
@@ -2939,9 +4165,14 @@ button svg, .status svg { flex: none; }
 .dirty-dot { margin-right: 5px; color: var(--danger); }
 .stats, .enc, .newline, .readonly { white-space: nowrap; }
 .enc, .newline { padding-left: 12px; border-left: 1px solid var(--border); }
-.findbar { flex: none; justify-content: flex-end; gap: 5px; padding: 5px 12px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 13px; }
+.findbar { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 5px 12px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 13px; }
+.find-row, .replace-row { justify-content: flex-end; gap: 5px; }
+.find-hint-row { justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; font-size: 11px; line-height: 1.4; color: var(--muted); }
+.find-scope { color: var(--muted); }
+.find-error { color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
 .findbar input { width: 240px; min-width: 0; padding: 6px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
-.find-count { min-width: 44px; text-align: center; color: var(--muted); font-size: 12px; }
+.find-opt { min-width: 34px; padding-inline: 7px !important; font-family: "Cascadia Code", Consolas, monospace; }
+.find-count { min-width: 44px; text-align: center; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: minmax(0,1fr); overflow: hidden; }
 .mode-split { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; }
 .editor, .preview, .outline { min-width: 0; height: 100%; overscroll-behavior: contain; }
@@ -3017,14 +4248,89 @@ button svg, .status svg { flex: none; }
   .toolbar button svg { width: 20px; height: 20px; }
   .overflow-menu { font-size: 14px; }
   .overflow-menu.recents { width: calc(100vw - 16px); }
-  .findbar { order: 2; width: 100%; padding: 4px 7px; border-top: 1px solid var(--border); border-bottom: 0; }
-  .findbar input { flex: 1; width: 0; font-size: 16px; }
+  .findbar {
+    order: 2;
+    width: 100%;
+    padding: 6px 8px max(6px, env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    border-bottom: 0;
+    border-radius: 14px 14px 0 0;
+    box-shadow: 0 -4px 18px #10244c1f;
+  }
+  .find-row, .replace-row { flex-wrap: wrap; gap: 4px; }
+  .findbar input { flex: 1 1 120px; width: auto; font-size: 16px; }
+  .find-opt { flex: 0 0 auto; }
+  .find-hint-row { font-size: 11px; }
   .main .preview { padding: 20px 14px 30px; }
   .outline-mask { position: fixed; inset: 0; background: #101d3659; z-index: 80; }
   .outline-drawer { position: fixed; inset: 0 0 0 auto; z-index: 90; width: min(280px, 80vw); box-shadow: -4px 0 16px #101d3626; }
   .modal-mask .modal { width: calc(100vw - 24px); max-width: 380px; max-height: calc(100vh - 32px); overflow: auto; }
   .modal-actions { flex-wrap: wrap; }
   .modal-actions button { flex: 1 1 auto; }
+}
+/* v0.4.0 P1-01 immersive reading. */
+.app.immersive .main { grid-template-columns: minmax(0, 1fr); }
+.app.immersive .editor { display: none; }
+.app.immersive .preview { display: block; padding-bottom: 76px; }
+.app.immersive .statusline { display: none; }
+.app.immersive:not(.chrome-visible) .toolbar { display: none; }
+.app.immersive.chrome-visible .toolbar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 50;
+  background: var(--bg);
+  box-shadow: 0 4px 18px #10244c26;
+}
+.app.immersive .outline:not(.outline-drawer) {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 240px;
+  z-index: 45;
+  box-shadow: -4px 0 18px #10244c24;
+}
+.immersive-progress { position: fixed; top: 0; left: 0; right: 0; height: 2px; z-index: 58; pointer-events: none; }
+.immersive-progress .progress-bar { height: 100%; background: var(--rule); }
+.reading-hud {
+  position: fixed;
+  left: 50%;
+  bottom: max(10px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 20px);
+  padding: 4px 6px 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  box-shadow: 0 2px 10px #10244c18;
+  z-index: 55;
+  pointer-events: none;
+}
+.reading-hud-chapter { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 34vw; color: var(--fg); font-weight: 600; }
+.reading-hud-progress, .reading-hud-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.reading-hud-outline {
+  pointer-events: auto;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .app.immersive.chrome-visible .toolbar { display: flex; }
+  .app.immersive .preview { padding-bottom: 70px; }
+  .reading-hud { gap: 6px; padding-left: 10px; font-size: 11px; }
+  .reading-hud-chapter { max-width: 28vw; }
+  .reading-hud-outline { min-height: 40px; min-width: 48px; }
 }
 .preview h1, .preview h2, .preview h3 { line-height: 1.45; margin: 22px 0 8px; }
 .preview h1 { font-size: 1.75em; letter-spacing: .02em; margin-bottom: 12px; }
@@ -3035,6 +4341,13 @@ button svg, .status svg { flex: none; }
 .preview a { color: var(--accent-border); text-underline-offset: 3px; }
 .preview .katex-display { overflow-x: auto; padding-block: 3px; max-width: 100%; }
 .preview .katex, .preview .katex-display, .preview .table-scroll, .preview pre, .preview .md-mermaid, .preview img { max-width: 100%; }
+/* v0.4.0 P1-02 formula wrappers: clickable, never widen the page. */
+.preview .md-math { cursor: pointer; }
+.preview .md-math-inline { display: inline-block; max-width: 100%; overflow-x: auto; overflow-y: hidden; vertical-align: middle; }
+.preview .md-math-block { margin: 10px 0; overflow-x: auto; max-width: 100%; }
+.preview .md-math-block .katex-display { margin: 0; }
+.preview .md-math-error { cursor: pointer; padding: 8px 10px; border: 1px dashed var(--danger); border-radius: 6px; background: var(--panel); max-width: 100%; overflow-x: auto; }
+.preview .md-math-error-text { color: var(--danger); font-family: "Cascadia Code", Consolas, monospace; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .preview img[hidden] { display: none; }
 .preview blockquote { border-left: 3px solid var(--rule); margin: 16px 0; padding: 10px 14px; color: var(--ok); background: var(--tint); font-size: 15px; }
 .preview blockquote > :last-child { margin-bottom: 0; }
@@ -3103,26 +4416,62 @@ button svg, .status svg { flex: none; }
 .modal-actions button { padding: 7px 14px; font-size: 13px; cursor: pointer; background: var(--input-bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; }
 .modal-actions button:first-child { background: var(--accent); color: var(--accent-border); font-weight: 600; }
 .modal-body { overflow-wrap: anywhere; }
-/* Image lightbox (todo 6 + v0.3.1): above findbar (60) and modals (100). */
-.img-lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.86); display: flex; align-items: center; justify-content: center; z-index: 1000; overflow: hidden; touch-action: none; user-select: none; }
-.img-lightbox-img { max-width: 92vw; max-height: 92vh; border-radius: 4px; box-shadow: 0 8px 40px rgba(0,0,0,.5); cursor: grab; transform-origin: center center; will-change: transform; touch-action: none; }
-.img-lightbox-img:active { cursor: grabbing; }
-.img-lightbox-bar { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; padding: 4px 6px; border-radius: 10px; background: rgba(20,28,45,.9); color: #fff; box-shadow: 0 4px 18px rgba(0,0,0,.35); z-index: 1001; }
-.img-lightbox-bar button { color: #fff; min-height: 36px; min-width: 40px; padding: 0 10px; border-radius: 6px; }
-@media (hover: hover) { .img-lightbox-bar button:hover { background: rgba(255,255,255,.14); } }
-.img-lightbox-pct { min-width: 48px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
-@media (pointer: coarse), (max-width: 640px) { .img-lightbox-bar button { min-height: 48px; min-width: 48px; } }
+/* v0.4.0 P1-04 editor-side search highlights. */
+.cm-editor .cm-find-hit { background: #ffe066; color: #222; border-radius: 2px; }
+.cm-editor .cm-find-hit.cm-find-current { background: #ff9f2e; color: #222; }
+.app.dark .cm-editor .cm-find-hit { background: #77641f; color: #fff; }
+.app.dark .cm-editor .cm-find-hit.cm-find-current { background: #c07f1c; color: #1e1e1e; }
 /* Image failure placeholder + in-place retry (v0.3.1). */
 .img-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; max-width: 100%; margin: 10px 0; padding: 12px 14px; border: 1px dashed var(--border); border-radius: 6px; background: var(--panel); color: var(--muted); font-size: 13px; }
 .img-error-text { overflow-wrap: anywhere; }
 .img-error .img-retry { padding: 4px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--accent-border); }
 @media (pointer: coarse), (max-width: 640px) { .img-error .img-retry { min-height: 48px; min-width: 48px; } }
 /* Reading settings dialog (v0.3.1). */
-.reading-settings { width: 420px; max-width: calc(100vw - 24px); }
+.app[data-theme="warm"] { --bg: #f5f0e6; --paper: #eee6d8; --fg: #382e22; --panel: #f0e9dc; }
+.app[data-theme="green"] { --bg: #e7f0e5; --paper: #dceada; --fg: #1c392c; --panel: #dfebde; }
+.app[data-theme="black"] { --bg: #000; --paper: #080808; --panel: #131313; --fg: #ececec; }
+.reading-settings { width: 420px; max-width: calc(100vw - 24px); max-height: calc(100dvh - 32px); overflow: auto; }
 .setting-row { display: flex; align-items: center; gap: 12px; min-height: 40px; font-size: 13px; }
 .setting-row > span:first-child { width: 64px; flex: none; color: var(--muted); }
 .setting-row select { flex: 1; min-width: 0; min-height: 34px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); color: var(--fg); font: inherit; }
 .setting-row input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent-border); }
+.setting-row.setting-check { gap: 8px; }
+.setting-row.setting-check input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent-border); }
+.setting-row.setting-check > span { flex: 1; color: var(--fg); }
 .setting-value { width: 48px; flex: none; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .reading-settings .modal-actions { margin-top: 14px; }
+/* P0-02/P0-03: conflict prompt, backup history and multi-draft recovery. */
+.conflict-modal { width: 440px; max-width: calc(100vw - 24px); }
+.modal-actions button.danger { color: var(--danger); }
+.backup-dialog { width: 480px; max-width: calc(100vw - 24px); max-height: calc(100vh - 32px); overflow: auto; }
+.backup-policy p { margin: 6px 0; line-height: 1.55; }
+.backup-toggle { display: flex; align-items: center; gap: 10px; min-height: 36px; font-weight: 600; color: var(--fg); }
+.backup-toggle input { width: 18px; height: 18px; accent-color: var(--accent-border); }
+.backup-section-title { font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
+.backup-empty { font-size: 13px; color: var(--muted); padding: 8px 0 12px; }
+.backup-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; max-height: 220px; overflow: auto; }
+.backup-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+.backup-time { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.backup-size { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.backup-row button { padding: 4px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); }
+.backup-error { color: var(--danger); font-size: 13px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.draft-recovery { width: 520px; max-width: calc(100vw - 24px); max-height: calc(100vh - 32px); display: flex; flex-direction: column; }
+.draft-list { display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow: auto; margin-bottom: 10px; }
+.draft-item { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; text-align: left; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); color: var(--fg); }
+.draft-item.selected { border-color: var(--accent-border); background: var(--accent); }
+.draft-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-time { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.draft-excerpt { grid-column: 1 / -1; font-size: 12px; color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.draft-preview { margin-bottom: 12px; }
+.draft-preview-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.draft-preview pre { margin: 0; max-height: 160px; overflow: auto; padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--fg); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (pointer: coarse), (max-width: 640px) {
+  .backup-row button, .draft-item { min-height: 48px; }
+}
+/* v0.4.0 P1-05/P1-06 image failure prompt and PDF preview dialog. */
+.export-failures { width: 520px; max-width: calc(100vw - 24px); max-height: calc(100vh - 32px); display: flex; flex-direction: column; }
+.export-failure-list { margin: 0 0 14px; padding: 0; list-style: none; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.export-failure-item { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+.export-failure-src { overflow-wrap: anywhere; color: var(--fg); }
+.export-failure-reason { color: var(--danger); }
 </style>

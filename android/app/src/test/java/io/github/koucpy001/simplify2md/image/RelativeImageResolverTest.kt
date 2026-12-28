@@ -106,6 +106,9 @@ class RelativeImageResolverTest {
         val result = resolver(s).resolve("images/foo.png", mdUri, "")
         assertTrue(result.url.startsWith("https://appassets.androidplatform.net/media/"))
         assertEquals("image/png", result.mime)
+        // v0.4.0 P1-03: resolved metadata feeds the viewer file size and save-as.
+        assertEquals(100L, result.size)
+        assertTrue(result.uri.contains("tree"))
     }
 
     @Test

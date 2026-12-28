@@ -28,10 +28,20 @@ class BridgeMethodsTest {
             "ClearDraft",
             "ClearRecents",
             "BrowserOpenURL",
+            "GetFileState",
+            "CreateBackup",
+            "ListBackups",
+            "LoadBackup",
+            "SetImmersive",
+            "SaveImageAs",
+            "RevealImage",
+            "SaveHtmlExport",
+            "SavePdfExport",
+            "SaveZipExport",
         )
         assertEquals(expected, BridgeMethods.WHITELIST)
-        assertEquals(18, BridgeMethods.WHITELIST.size)
-        assertEquals(17, BridgeMethods.APP_FUNCTION_COUNT)
+        assertEquals(28, BridgeMethods.WHITELIST.size)
+        assertEquals(27, BridgeMethods.APP_FUNCTION_COUNT)
     }
 
     @Test

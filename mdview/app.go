@@ -3,15 +3,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +68,18 @@ type App struct {
 	// configDir overrides the base config directory (default os.UserConfigDir),
 	// so config-touching bindings can be tested off the real filesystem.
 	configDir string
+	// fullscreenActive tracks the immersive fullscreen request so repeated
+	// SetImmersive(true, ...) calls (e.g. toggling keep-awake) do not re-enter
+	// fullscreen or exit a window that was never fullscreened by us.
+	fullscreenActive atomic.Bool
+	// Test seams for native-only operations. nil means production behaviour.
+	fullscreenFn    func(enabled bool) error
+	saveImageDialog func(defaultName, pattern string) (string, error)
+	revealFn        func(abs string) error
+	// v0.4.0 P1-05/P1-06 export seams and single-flight guard.
+	exportBusy   atomic.Bool
+	exportDialog func(title, defaultName, pattern string) (string, error)
+	pdfRenderer  func(html string) ([]byte, error)
 }
 
 const (
@@ -149,12 +166,52 @@ func (a *App) ConfirmExit() {
 // SetTitle updates the native window title.
 func (a *App) SetTitle(title string) { runtime.WindowSetTitle(a.ctx, title) }
 
+// SetImmersive toggles immersive reading fullscreen (v0.4.0 P1-01). keepAwake
+// is Android-only (screen-on); Windows keeps the window fullscreen state and
+// restores the previous non-fullscreen placement on disable.
+func (a *App) SetImmersive(enabled bool, keepAwake bool) error {
+	_ = keepAwake
+	if enabled {
+		if a.fullscreenActive.Swap(true) {
+			return nil
+		}
+	} else {
+		if !a.fullscreenActive.Swap(false) {
+			return nil
+		}
+	}
+	if a.fullscreenFn != nil {
+		err := a.fullscreenFn(enabled)
+		if err != nil {
+			a.fullscreenActive.Store(!enabled)
+		}
+		return err
+	}
+	if a.ctx == nil {
+		a.fullscreenActive.Store(!enabled)
+		return errors.New("no window context")
+	}
+	if enabled {
+		runtime.WindowFullscreen(a.ctx)
+	} else {
+		runtime.WindowUnfullscreen(a.ctx)
+	}
+	return nil
+}
+
 // OpenResult is returned by OpenFile / ReadFileAt.
 type OpenResult struct {
 	Path     string `json:"path"`
 	Content  string `json:"content"`
 	Encoding string `json:"encoding"`
 	Newline  string `json:"newline"`
+	// Sha256 is the raw on-disk bytes hash used as the save-conflict baseline.
+	Sha256 string `json:"sha256"`
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // OpenFile shows a native file dialog and reads the chosen Markdown file.
@@ -190,7 +247,13 @@ func (a *App) ReadFileAt(path string) (OpenResult, error) {
 	a.recordRecent(path)
 	a.allowWrite(path)
 	a.startWatching(path)
-	return OpenResult{Path: path, Content: decodeBytes(b, enc), Encoding: enc, Newline: nl}, nil
+	return OpenResult{
+		Path:     path,
+		Content:  decodeBytes(b, enc),
+		Encoding: enc,
+		Newline:  nl,
+		Sha256:   sha256Hex(b),
+	}, nil
 }
 
 // allowWrite records path as a permitted save target (after an explicit
@@ -256,6 +319,213 @@ func (a *App) PickSavePath(defaultName string) (string, error) {
 		a.allowWrite(p)
 	}
 	return p, nil
+}
+
+// ---- file safety: save-conflict state + pre-overwrite history (P0-02/P0-03) ----
+
+// FileState is the content hash + size used to detect external changes without
+// trusting mtime (same-length rewrites and timestamp-unavailable files).
+type FileState struct {
+	Exists bool   `json:"exists"`
+	Sha256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// GetFileState hashes the current bytes at path. A missing file is an ordinary
+// {exists:false} result; permission and I/O failures are errors so the
+// frontend can show the "read failed" conflict path.
+func (a *App) GetFileState(path string) (FileState, error) {
+	if path == "" {
+		return FileState{}, errors.New("empty path")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return FileState{}, nil
+		}
+		return FileState{}, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return FileState{}, err
+	}
+	return FileState{Exists: true, Sha256: hex.EncodeToString(h.Sum(nil)), Size: n}, nil
+}
+
+// BackupInfo describes one pre-overwrite snapshot.
+type BackupInfo struct {
+	ID        string `json:"id"`
+	CreatedAt int64  `json:"createdAt"`
+	Size      int64  `json:"size"`
+}
+
+// BackupContent is the decoded snapshot returned to the editor.
+type BackupContent struct {
+	ID        string `json:"id"`
+	CreatedAt int64  `json:"createdAt"`
+	Content   string `json:"content"`
+	Encoding  string `json:"encoding"`
+	Newline   string `json:"newline"`
+}
+
+const backupRetention = 5
+
+// backupIDRe is the only gate on a backup file name: numeric milliseconds
+// only, so an id can never escape the per-document backup directory.
+var backupIDRe = regexp.MustCompile(`^[0-9]{1,18}$`)
+
+// backupRoot returns <configDir>/simplify2md/backups; configDir is injected by
+// tests so they never touch the real user profile.
+func (a *App) backupRoot() string {
+	base := a.configDir
+	if base == "" {
+		var err error
+		base, err = os.UserConfigDir()
+		if err != nil {
+			return ""
+		}
+	}
+	return filepath.Join(base, "simplify2md", "backups")
+}
+
+func (a *App) backupDirFor(path string) string {
+	root := a.backupRoot()
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, sha256Hex([]byte(path)))
+}
+
+func parseBackupFileName(name string) (string, int64, bool) {
+	if !strings.HasSuffix(name, ".bak") {
+		return "", 0, false
+	}
+	id := strings.TrimSuffix(name, ".bak")
+	if !backupIDRe.MatchString(id) {
+		return "", 0, false
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return id, n, true
+}
+
+func (a *App) backupEntries(path string) ([]BackupInfo, error) {
+	dir := a.backupDirFor(path)
+	if dir == "" {
+		return nil, errors.New("cannot resolve backup directory")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []BackupInfo{}, nil
+		}
+		return nil, err
+	}
+	out := make([]BackupInfo, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		id, createdAt, ok := parseBackupFileName(e.Name())
+		if !ok {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, BackupInfo{ID: id, CreatedAt: createdAt, Size: info.Size()})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+// CreateBackup snapshots the current on-disk bytes of path. A missing file is a
+// no-op (nothing to preserve); other read failures abort so the caller can
+// refuse to overwrite without a backup. Retention keeps the newest 5 per path.
+func (a *App) CreateBackup(path string) error {
+	if path == "" {
+		return errors.New("empty path")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dir := a.backupDirFor(path)
+	if dir == "" {
+		return errors.New("cannot resolve backup directory")
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	existing, err := a.backupEntries(path)
+	if err != nil {
+		return err
+	}
+	idNum := time.Now().UnixMilli()
+	for _, e := range existing {
+		if e.CreatedAt >= idNum {
+			idNum = e.CreatedAt + 1
+		}
+	}
+	id := strconv.FormatInt(idNum, 10)
+	if err := writeFileAtomic(filepath.Join(dir, id+".bak"), raw); err != nil {
+		return err
+	}
+	if list, err := a.backupEntries(path); err == nil {
+		for i := backupRetention; i < len(list); i++ {
+			_ = os.Remove(filepath.Join(dir, list[i].ID+".bak"))
+		}
+	}
+	return nil
+}
+
+// ListBackups returns snapshots for path, newest first.
+func (a *App) ListBackups(path string) ([]BackupInfo, error) {
+	if path == "" {
+		return nil, errors.New("empty path")
+	}
+	return a.backupEntries(path)
+}
+
+// LoadBackup decodes one snapshot with the same encoding/newline detection as
+// ReadFileAt so restoring preserves the original file's byte conventions.
+func (a *App) LoadBackup(path, id string) (BackupContent, error) {
+	if path == "" {
+		return BackupContent{}, errors.New("empty path")
+	}
+	if !backupIDRe.MatchString(id) {
+		return BackupContent{}, fmt.Errorf("invalid backup id %q", id)
+	}
+	dir := a.backupDirFor(path)
+	if dir == "" {
+		return BackupContent{}, errors.New("cannot resolve backup directory")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, id+".bak"))
+	if err != nil {
+		return BackupContent{}, err
+	}
+	createdAt, _ := strconv.ParseInt(id, 10, 64)
+	enc := detectEncoding(raw)
+	return BackupContent{
+		ID:        id,
+		CreatedAt: createdAt,
+		Content:   decodeBytes(raw, enc),
+		Encoding:  enc,
+		Newline:   detectNewline(raw),
+	}, nil
 }
 
 // writeFileAtomic writes b to path via a temp file in the same directory plus
@@ -361,10 +631,11 @@ func (a *App) stopWatchingLocked() {
 
 // ---- image loading ----
 
-// ImageData carries base64 bytes + mime for a local image.
+// ImageData carries base64 bytes + mime + byte size for a local image.
 type ImageData struct {
 	B64  string `json:"b64"`
 	Mime string `json:"mime"`
+	Size int64  `json:"size"`
 }
 
 // maxImageBytes caps what LoadImageForSrc will bridge to the WebView; base64
@@ -411,7 +682,134 @@ func (a *App) LoadImageForSrc(src, mdPath, imageRoot string) (ImageData, error) 
 	if err != nil {
 		return ImageData{}, imageLoadError(err, abs)
 	}
-	return ImageData{B64: base64.StdEncoding.EncodeToString(b), Mime: mimeByExt(ext)}, nil
+	return ImageData{B64: base64.StdEncoding.EncodeToString(b), Mime: mimeByExt(ext), Size: st.Size()}, nil
+}
+
+// resolveImageOperationPath validates an image reference for file operations
+// (save-as / reveal). Relative references require mdPath to be a document this
+// session opened or saved, mirroring the canWrite allowlist; absolute image
+// sources are allowed only when they are a supported, existing image file.
+func (a *App) resolveImageOperationPath(src, mdPath, imageRoot string) (string, error) {
+	if src == "" {
+		return "", errors.New("empty src")
+	}
+	probe := strings.ReplaceAll(src, "\\", "/")
+	isAbsolute := strings.HasPrefix(probe, "/") || hasDriveLetter(probe)
+	if !isAbsolute {
+		if mdPath == "" || !a.canWrite(mdPath) {
+			return "", errors.New("path not permitted")
+		}
+	}
+	abs := resolveImagePath(src, mdPath, imageRoot)
+	ext := filepath.Ext(abs)
+	if mimeByExt(ext) == "application/octet-stream" {
+		return "", fmt.Errorf("image-unsupported-format: %s", ext)
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return "", imageLoadError(err, abs)
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("image-load-failed: not a regular file: %s", abs)
+	}
+	if st.Size() > maxImageBytes {
+		return "", fmt.Errorf("image-too-large: image larger than %d MB: %s", maxImageBytes>>20, abs)
+	}
+	return abs, nil
+}
+
+// sanitizeImageSaveName keeps only the basename and strips characters Windows
+// forbids in file names, falling back to the source file's name.
+func sanitizeImageSaveName(name, abs string) string {
+	base := strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	base = strings.Map(func(r rune) rune {
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return '_'
+		}
+		return r
+	}, base)
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." || base == ".." {
+		base = filepath.Base(abs)
+	}
+	return base
+}
+
+// SaveImageAs copies the original image bytes to a user-chosen destination.
+// Cancel returns "" with no error, matching PickSavePath.
+func (a *App) SaveImageAs(src, mdPath, imageRoot, defaultName string) (string, error) {
+	abs, err := a.resolveImageOperationPath(src, mdPath, imageRoot)
+	if err != nil {
+		return "", err
+	}
+	name := sanitizeImageSaveName(defaultName, abs)
+	ext := filepath.Ext(abs)
+	pattern := "*" + ext
+	dialog := a.saveImageDialog
+	if dialog == nil {
+		if a.ctx == nil {
+			return "", errors.New("no window context")
+		}
+		dialog = func(defaultName, pattern string) (string, error) {
+			return runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+				Title:           "图片另存为",
+				DefaultFilename: defaultName,
+				Filters: []runtime.FileFilter{
+					{DisplayName: "图片", Pattern: pattern},
+					{DisplayName: "所有文件", Pattern: "*.*"},
+				},
+			})
+		}
+	}
+	dest, err := dialog(name, pattern)
+	if err != nil {
+		return "", err
+	}
+	if dest == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(abs)
+	if err != nil {
+		return "", imageLoadError(err, abs)
+	}
+	if int64(len(raw)) > maxImageBytes {
+		return "", fmt.Errorf("image-too-large: image larger than %d MB: %s", maxImageBytes>>20, abs)
+	}
+	if err := writeFileAtomic(dest, raw); err != nil {
+		return "", fmt.Errorf("image-save-failed: %w", err)
+	}
+	return dest, nil
+}
+
+// RevealImage opens the OS file manager with the resolved image selected.
+// Windows only; other platforms report a stable unsupported token.
+func (a *App) RevealImage(src, mdPath, imageRoot string) error {
+	abs, err := a.resolveImageOperationPath(src, mdPath, imageRoot)
+	if err != nil {
+		return err
+	}
+	if a.revealFn != nil {
+		return a.revealFn(abs)
+	}
+	if goruntime.GOOS != "windows" {
+		return errors.New("image-reveal-unsupported")
+	}
+	explorer := "explorer.exe"
+	if root := os.Getenv("SystemRoot"); root != "" {
+		candidate := filepath.Join(root, "explorer.exe")
+		if _, statErr := os.Stat(candidate); statErr == nil {
+			explorer = candidate
+		}
+	}
+	cmd := exec.Command(explorer, "/select,"+abs)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("image-reveal-failed: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // resolveImagePath turns a markdown image src into an absolute filesystem

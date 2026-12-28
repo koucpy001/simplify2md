@@ -28,8 +28,22 @@ function trimKatexFonts() {
 }
 
 // https://vitejs.dev/config/
-export default defineConfig(({mode}) => ({
-  plugins: [vue(), trimKatexFonts()],
+export default defineConfig(({mode, command}) => ({
+  plugins: [vue(), trimKatexFonts(), {
+    // Emit the module worker in the same Rollup graph so both entry points
+    // import one copy of markdown-it, KaTeX and highlight.js.
+    name: 'markdown-worker-url',
+    resolveId(id) {
+      if (id === 'virtual:markdown-worker-url') return '\0' + id
+    },
+    load(id) {
+      if (id !== '\0virtual:markdown-worker-url') return
+      const path = '/src/lib/markdown.worker.ts'
+      if (command === 'serve') return `export default "${path}"`
+      const ref = this.emitFile({ type: 'chunk', id: fileURLToPath(new URL('.' + path, import.meta.url)) })
+      return `export default import.meta.ROLLUP_FILE_URL_${ref}`
+    },
+  }],
   build: {
     // Small fonts such as Size3 must remain same-origin files under the app CSP.
     assetsInlineLimit: path => /KaTeX_[\w-]+\.woff2$/i.test(path) ? false : undefined,

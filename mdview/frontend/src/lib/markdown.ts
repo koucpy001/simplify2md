@@ -1,6 +1,7 @@
 import MarkdownIt from 'markdown-it';
 import anchor from 'markdown-it-anchor';
 import hljs from 'highlight.js/lib/common';
+import katexLib from 'katex';
 import 'katex/contrib/mhchem';
 // @ts-ignore — types are loose
 import katex from '@vscode/markdown-it-katex';
@@ -108,6 +109,18 @@ md.core.ruler.push('source_line_map', (state) => {
     if (!tok.map || tok.map.length < 1) continue;
     const line = tok.map[0] + 1; // 1-indexed
     tok.attrJoin('data-source-line', String(line));
+    if (tok.type === 'math_block') tok.meta = { ...(tok.meta || {}), sourceLine: line };
+  }
+  // Inline math children carry no map of their own: inherit the enclosing
+  // block's start line so the formula viewer can still locate its source.
+  for (const tok of state.tokens) {
+    if (tok.type !== 'inline' || !tok.map || tok.map.length < 1 || !tok.children) continue;
+    const line = tok.map[0] + 1;
+    for (const child of tok.children) {
+      if (child.type.startsWith('math_')) {
+        child.meta = { ...(child.meta || {}), sourceLine: line };
+      }
+    }
   }
 });
 
@@ -241,6 +254,77 @@ md.core.ruler.after('inline', 'github_callouts', (state) => {
     }
   }
 });
+
+// ---- math viewer markup (v0.4.0 P1-02) --------------------------------------
+// Replaces the plugin's renderers so every formula keeps its real LaTeX source
+// (token content, never reverse-engineered from rendered text) plus its source
+// line in data attributes. Errors are caught per formula with throwOnError so
+// one bad formula shows a clear message while every other formula still renders.
+type MathToken = { content: string; meta?: { sourceLine?: number } | null };
+
+function mathDisplayModeForInline(latex: string): boolean {
+  return /\\begin\{(align|equation|gather|cd|alignat)\}/i.test(latex);
+}
+
+function renderMathWrapper(
+  latex: string,
+  displayMode: boolean,
+  line: number,
+  inline: boolean,
+): string {
+  const tag = inline ? 'span' : 'div';
+  const layout = inline ? 'md-math-inline' : 'md-math-block katex-block';
+  const attrs =
+    ` class="md-math ${layout}" data-math-src="${encodeURIComponent(latex)}"` +
+    ` data-math-display="${displayMode ? '1' : '0'}" data-math-line="${line || 0}"` +
+    ` role="button" tabindex="0"`;
+  try {
+    const html = katexLib.renderToString(latex, { displayMode, throwOnError: true });
+    return `<${tag}${attrs}>${html}</${tag}>`;
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    const label = message.replace(/^KaTeX parse error:\s*/i, '');
+    return (
+      `<${tag}${attrs.replace(' class="', ' class="md-math-error ')}` +
+      ` data-math-error="${encodeURIComponent(message)}">` +
+      `<span class="katex-error md-math-error-text">公式渲染失败：${escapeHtml(label)}</span>` +
+      `</${tag}>`
+    );
+  }
+}
+
+function mathLineOf(tok: MathToken): number {
+  const line = tok.meta?.sourceLine;
+  return typeof line === 'number' && Number.isFinite(line) ? line : 0;
+}
+
+function renderMathInline(tokens: Array<MathToken>, idx: number): string {
+  const tok = tokens[idx];
+  const content = tok.content || '';
+  const hasBacktick = content.length > 2 && content[0] === '`' && content[content.length - 1] === '`';
+  const latex = hasBacktick ? content.slice(1, -1) : content;
+  return renderMathWrapper(latex, mathDisplayModeForInline(latex), mathLineOf(tok), true);
+}
+
+function renderMathBlock(tokens: Array<MathToken>, idx: number): string {
+  const tok = tokens[idx];
+  return renderMathWrapper(tok.content || '', true, mathLineOf(tok), false) + '\n';
+}
+
+md.renderer.rules.math_inline = (tokens, idx) => renderMathInline(tokens as Array<MathToken>, idx);
+md.renderer.rules.math_inline_block = (tokens, idx) => renderMathBlock(tokens as Array<MathToken>, idx);
+md.renderer.rules.math_inline_bare_block = (tokens, idx) => renderMathBlock(tokens as Array<MathToken>, idx);
+md.renderer.rules.math_block = (tokens, idx) => renderMathBlock(tokens as Array<MathToken>, idx);
+const mathFenceRenderer = md.renderer.rules.fence;
+md.renderer.rules.fence = function (tokens, idx, options, env, self) {
+  const tok = tokens[idx];
+  if (tok.info.trim().toLowerCase() === 'math') {
+    return renderMathWrapper(tok.content || '', true, (tok.map && tok.map[0] + 1) || 0, false) + '\n';
+  }
+  return mathFenceRenderer
+    ? mathFenceRenderer(tokens, idx, options, env, self)
+    : self.renderToken(tokens, idx, options);
+};
 
 function slugify(s: string): string {
   return s
@@ -822,25 +906,24 @@ function buildBlocks(
   env: Record<string, unknown>,
   fmBlock: string | null,
 ): string[] {
-  const groups: MarkdownToken[][] = [];
+  const blocks: string[] = [];
+  if (fmBlock) blocks.push(fmBlock);
+  const append = (group: MarkdownToken[]) => {
+    const html = md.renderer.render(group, md.options, env);
+    if (html.trim() !== '') blocks.push(html);
+  };
   let current: MarkdownToken[] = [];
   let depth = 0;
   for (const tok of tokens) {
     current.push(tok);
     depth += tok.nesting;
     if (depth <= 0) {
-      groups.push(current);
+      append(current);
       current = [];
       depth = 0;
     }
   }
-  if (current.length) groups.push(current);
-  const blocks: string[] = [];
-  if (fmBlock) blocks.push(fmBlock);
-  for (const group of groups) {
-    const html = md.renderer.render(group, md.options, env);
-    if (html.trim() !== '') blocks.push(html);
-  }
+  if (current.length) append(current);
   return blocks;
 }
 

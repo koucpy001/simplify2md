@@ -4,9 +4,11 @@
 // panel: soloMD's Windows IME work (issue #108) shows custom ViewPlugins are
 // what break CJK composition in WebView2; their Windows builds ship this same
 // base-highlighting path for vim users.
-import { EditorState, Compartment } from '@codemirror/state'
+import { EditorState, Compartment, StateEffect, StateField } from '@codemirror/state'
 import {
   EditorView,
+  Decoration,
+  DecorationSet,
   keymap,
   lineNumbers,
   highlightActiveLine,
@@ -64,6 +66,46 @@ function highlightForTheme(dark: boolean) {
   return syntaxHighlighting(dark ? oneDarkHighlightStyle : defaultHighlightStyle)
 }
 
+// Find/replace highlights (v0.4.0 P1-04): editor-side match marks driven by
+// App.vue's search engine. Bounded so a huge result set stays responsive.
+export interface EditorSearchMark {
+  from: number
+  to: number
+}
+
+const MAX_EDITOR_MARKS = 1000
+const setSearchMarksEffect = StateEffect.define<{ marks: EditorSearchMark[]; current: number }>()
+
+const searchMarkField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    for (const effect of tr.effects) {
+      if (!effect.is(setSearchMarksEffect)) continue
+      const total = tr.state.doc.length
+      const marks = effect.value.marks
+      const ranges = []
+      for (let i = 0; i < marks.length && i < MAX_EDITOR_MARKS; i++) {
+        const m = marks[i]
+        if (m.to <= m.from || m.from < 0 || m.to > total) continue
+        const cls = i === effect.value.current ? 'cm-find-hit cm-find-current' : 'cm-find-hit'
+        ranges.push(Decoration.mark({ class: cls }).range(m.from, m.to))
+      }
+      return Decoration.set(ranges, true)
+    }
+    return deco.map(tr.changes)
+  },
+  provide: (field) => EditorView.decorations.from(field),
+})
+
+export function setEditorSearchMarks(view: EditorView | null, marks: EditorSearchMark[], current: number) {
+  if (!view) return
+  view.dispatch({ effects: setSearchMarksEffect.of({ marks, current }) })
+}
+
+export function clearEditorSearchMarks(view: EditorView | null) {
+  setEditorSearchMarks(view, [], -1)
+}
+
 export function createMarkdownState(
   doc: string,
   dark: boolean,
@@ -85,6 +127,7 @@ export function createMarkdownState(
       EditorView.lineWrapping,
       placeholder('打开或输入 Markdown...'),
       mdviewTheme,
+      searchMarkField,
       hlCompartment.of(highlightForTheme(dark)),
       markdown(),
       keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),

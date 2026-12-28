@@ -21,6 +21,7 @@ class ImageBindings(private val resolver: RelativeImageResolver) {
         return JSONObject()
             .put(KEY_URL, resolved.url)
             .put(KEY_MIME, resolved.mime)
+            .put(KEY_SIZE, resolved.size ?: JSONObject.NULL)
     }
 
     fun registerOn(bridge: Bridge) {
@@ -36,5 +37,6 @@ class ImageBindings(private val resolver: RelativeImageResolver) {
     companion object {
         const val KEY_URL = "url"
         const val KEY_MIME = "mime"
+        const val KEY_SIZE = "size"
     }
 }

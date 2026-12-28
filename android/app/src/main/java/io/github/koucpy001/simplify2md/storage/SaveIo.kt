@@ -72,6 +72,9 @@ interface BackupFileSystem {
     /** Bytes of a backup/journal file, or null when it does not exist. */
     fun read(name: String): ByteArray?
 
+    /** Byte length of an existing file, or -1 when it does not exist. */
+    fun size(name: String): Long
+
     /** Atomically replaces [name] (write a sibling temp file, then rename). */
     fun writeAtomic(name: String, bytes: ByteArray)
 

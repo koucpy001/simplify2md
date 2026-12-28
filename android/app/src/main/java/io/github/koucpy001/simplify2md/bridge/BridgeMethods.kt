@@ -7,7 +7,7 @@ package io.github.koucpy001.simplify2md.bridge
  * every other name is rejected before any lookup happens. The set is written
  * out literally so no reflective or classpath-driven dispatch can widen it.
  *
- * The frozen cross-platform `@bridge` export set is 20 symbols: these 17 App
+ * The fixed cross-platform `@bridge` export set is 30 symbols: these 27 App
  * functions plus `BrowserOpenURL` (also a `__bridgeCall` method), and two that
  * do not travel through `__bridgeCall` — `EventsOn` (JS-local event registry)
  * and `notifyBridgeReady` (separate `__bridgeReady` interface method).
@@ -34,6 +34,16 @@ object BridgeMethods {
     const val CLEAR_DRAFT = "ClearDraft"
     const val CLEAR_RECENTS = "ClearRecents"
     const val BROWSER_OPEN_URL = "BrowserOpenURL"
+    const val GET_FILE_STATE = "GetFileState"
+    const val CREATE_BACKUP = "CreateBackup"
+    const val LIST_BACKUPS = "ListBackups"
+    const val LOAD_BACKUP = "LoadBackup"
+    const val SET_IMMERSIVE = "SetImmersive"
+    const val SAVE_IMAGE_AS = "SaveImageAs"
+    const val REVEAL_IMAGE = "RevealImage"
+    const val SAVE_HTML_EXPORT = "SaveHtmlExport"
+    const val SAVE_PDF_EXPORT = "SavePdfExport"
+    const val SAVE_ZIP_EXPORT = "SaveZipExport"
 
     val WHITELIST: Set<String> = setOf(
         OPEN_FILE,
@@ -54,10 +64,20 @@ object BridgeMethods {
         CLEAR_DRAFT,
         CLEAR_RECENTS,
         BROWSER_OPEN_URL,
+        GET_FILE_STATE,
+        CREATE_BACKUP,
+        LIST_BACKUPS,
+        LOAD_BACKUP,
+        SET_IMMERSIVE,
+        SAVE_IMAGE_AS,
+        REVEAL_IMAGE,
+        SAVE_HTML_EXPORT,
+        SAVE_PDF_EXPORT,
+        SAVE_ZIP_EXPORT,
     )
 
-    /** The 17 App functions of the frozen export set; `BrowserOpenURL` is not counted. */
-    const val APP_FUNCTION_COUNT = 17
+    /** The 27 App functions of the fixed export set; `BrowserOpenURL` is not counted. */
+    const val APP_FUNCTION_COUNT = 27
 
     fun isKnown(method: String): Boolean = WHITELIST.contains(method)
 }

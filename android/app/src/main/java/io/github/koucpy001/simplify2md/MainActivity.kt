@@ -22,6 +22,7 @@ import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewAssetLoader
 import io.github.koucpy001.simplify2md.binding.BackKeyGuard
@@ -30,6 +31,9 @@ import io.github.koucpy001.simplify2md.binding.DirtyFlag
 import io.github.koucpy001.simplify2md.binding.ExternalLinks
 import io.github.koucpy001.simplify2md.binding.ExternalLinksBindings
 import io.github.koucpy001.simplify2md.binding.ExternalUrlLauncher
+import io.github.koucpy001.simplify2md.binding.ImmersiveBindings
+import io.github.koucpy001.simplify2md.binding.ImmersiveController
+import io.github.koucpy001.simplify2md.binding.ImmersiveHost
 import io.github.koucpy001.simplify2md.binding.IntentPayload
 import io.github.koucpy001.simplify2md.binding.IntentRoute
 import io.github.koucpy001.simplify2md.binding.IntentRouter
@@ -40,10 +44,15 @@ import io.github.koucpy001.simplify2md.bridge.Bridge
 import io.github.koucpy001.simplify2md.encoding.CommonHanStatisticDetector
 import io.github.koucpy001.simplify2md.ime.WebViewMinVersion
 import io.github.koucpy001.simplify2md.image.AndroidChildDocumentUriBuilder
+import io.github.koucpy001.simplify2md.image.AndroidImageBytesReader
 import io.github.koucpy001.simplify2md.image.AndroidImageDocumentReader
+import io.github.koucpy001.simplify2md.image.AndroidImageDocumentWriter
+import io.github.koucpy001.simplify2md.image.AndroidImageSaveLauncher
 import io.github.koucpy001.simplify2md.image.AndroidTreeGrantPersistence
 import io.github.koucpy001.simplify2md.image.AndroidTreeLauncher
 import io.github.koucpy001.simplify2md.image.ImageBindings
+import io.github.koucpy001.simplify2md.image.ImageFileBindings
+import io.github.koucpy001.simplify2md.image.ImageSaveStore
 import io.github.koucpy001.simplify2md.image.ImageTreeStore
 import io.github.koucpy001.simplify2md.image.MediaTokenStore
 import io.github.koucpy001.simplify2md.image.RelativeImageResolver
@@ -61,9 +70,16 @@ import io.github.koucpy001.simplify2md.storage.AndroidSafLauncher
 import io.github.koucpy001.simplify2md.storage.AndroidSaveDocumentIo
 import io.github.koucpy001.simplify2md.storage.AndroidUriGrantReleaser
 import io.github.koucpy001.simplify2md.storage.AndroidUriPermissionStore
+import io.github.koucpy001.simplify2md.storage.BackupHistoryStore
 import io.github.koucpy001.simplify2md.storage.CurrentDocument
+import io.github.koucpy001.simplify2md.storage.AndroidExportDocumentWriter
+import io.github.koucpy001.simplify2md.storage.AndroidExportSaveLauncher
+import io.github.koucpy001.simplify2md.storage.AndroidWebViewPdfRenderer
 import io.github.koucpy001.simplify2md.storage.DraftBindings
 import io.github.koucpy001.simplify2md.storage.DraftStore
+import io.github.koucpy001.simplify2md.storage.ExportBindings
+import io.github.koucpy001.simplify2md.storage.ExportStore
+import io.github.koucpy001.simplify2md.storage.FileSafetyBindings
 import io.github.koucpy001.simplify2md.storage.ForegroundRefreshIo
 import io.github.koucpy001.simplify2md.storage.ForegroundRefreshPolicy
 import io.github.koucpy001.simplify2md.storage.ReconcileCoordinator
@@ -130,6 +146,16 @@ class MainActivity : Activity() {
 
     /** The tree picker for relative-image authorization (todo 13c). */
     private lateinit var treeLauncher: AndroidTreeLauncher
+
+    /** Save-as destination picker for image files (v0.4.0 P1-03). */
+    private lateinit var imageSaveLauncher: AndroidImageSaveLauncher
+
+    /** Destination picker for HTML / PDF export (v0.4.0 P1-05/P1-06). */
+    private lateinit var exportSaveLauncher: AndroidExportSaveLauncher
+
+    /** Immersive reading bars + keep-awake state (v0.4.0 P1-01). */
+    private lateinit var immersiveController: ImmersiveController
+    private var resumed = false
 
     /**
      * App-private save IO (todo 11). Created before the WebView so startup
@@ -398,6 +424,59 @@ class MainActivity : Activity() {
         )
         ImageBindings(imageResolver).registerOn(bridge)
 
+        // Image file operations (P1-03): same resolver/SAF grant rules as
+        // preview loading; save-as asks the system for a destination document.
+        imageSaveLauncher = AndroidImageSaveLauncher(this)
+        ImageFileBindings(
+            ImageSaveStore(
+                resolver = imageResolver,
+                bytes = AndroidImageBytesReader(contentResolver),
+                launcher = imageSaveLauncher,
+                writer = AndroidImageDocumentWriter(contentResolver),
+            ),
+        ).registerOn(bridge)
+
+        // Offline HTML / PDF export (P1-05/P1-06): SAF create-document for the
+        // destination; PDF is rendered by a hidden WebView print adapter to a
+        // cache file and only then copied to the created document.
+        exportSaveLauncher = AndroidExportSaveLauncher(this)
+        ExportBindings(
+            ExportStore(
+                launcher = exportSaveLauncher,
+                writer = AndroidExportDocumentWriter(contentResolver),
+                pdfRenderer = AndroidWebViewPdfRenderer(this),
+            ),
+        ).registerOn(bridge)
+
+        // Immersive reading (P1-01): hide/show system bars and hold the screen
+        // awake only while reading is active in the foreground.
+        immersiveController = ImmersiveController(object : ImmersiveHost {
+            override fun setSystemBarsHidden(hidden: Boolean) {
+                runOnUiThread {
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    controller.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    if (hidden) {
+                        controller.hide(WindowInsetsCompat.Type.systemBars())
+                    } else {
+                        controller.show(WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+            }
+
+            override fun setKeepScreenOn(enabled: Boolean) {
+                runOnUiThread {
+                    if (enabled) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+            }
+        })
+        if (!resumed) immersiveController.onPause()
+        ImmersiveBindings(immersiveController).registerOn(bridge)
+
         val documentReader = AndroidDocumentContentReader(contentResolver)
         SafBindings(
             safStore,
@@ -466,6 +545,17 @@ class MainActivity : Activity() {
             SaveStore(backupFs, saveIo, saveIo),
             onSelfWrite = selfWriteWindow::mark,
             canWrite = { uri -> !safStore.describe(uri).readonly },
+        ).registerOn(bridge)
+
+        // P0-02/P0-03: content-hash conflict state + pre-overwrite backup history.
+        // History uses filesDir/backups/ (plural), separate from SaveStore's
+        // rollback filesDir/backup/ namespace.
+        FileSafetyBindings(
+            saveIo,
+            BackupHistoryStore(
+                AndroidBackupFileSystem(filesDir, BackupHistoryStore.DIR_NAME),
+                statDetector = CommonHanStatisticDetector,
+            ),
         ).registerOn(bridge)
 
         // Autosave drafts (todo 14): app-private filesDir/autosave/, keys are
@@ -575,6 +665,7 @@ class MainActivity : Activity() {
         val root = failed.parent as? FrameLayout
         // The renderer is gone. Do not evaluate the normal JS reset on a dead view.
         bridge.dispose()
+        immersiveController.set(false, false)
         root?.removeView(failed)
         failed.destroy()
         mediaTokens.clear()
@@ -600,6 +691,12 @@ class MainActivity : Activity() {
             return
         }
         if (::treeLauncher.isInitialized && treeLauncher.onActivityResult(requestCode, resultCode, data)) {
+            return
+        }
+        if (::imageSaveLauncher.isInitialized && imageSaveLauncher.onActivityResult(requestCode, resultCode, data)) {
+            return
+        }
+        if (::exportSaveLauncher.isInitialized && exportSaveLauncher.onActivityResult(requestCode, resultCode, data)) {
             return
         }
     }
@@ -722,6 +819,8 @@ class MainActivity : Activity() {
      */
     override fun onResume() {
         super.onResume()
+        resumed = true
+        if (::immersiveController.isInitialized) immersiveController.onResume()
         // The policy performs provider IO (openInputStream for canRead, a full
         // document read for reRead). On a cloud-backed SAF document that blocks
         // until the provider answers, so it must never run on the main thread
@@ -733,7 +832,19 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        resumed = false
+        if (::immersiveController.isInitialized) immersiveController.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::immersiveController.isInitialized) immersiveController.refreshWindow()
+    }
+
     override fun onDestroy() {
+        if (::immersiveController.isInitialized) immersiveController.onDestroy()
         // Stop the reconciliation coroutine: destroying the Activity must not
         // leave a dialog or IO continuation alive.
         scope.cancel()

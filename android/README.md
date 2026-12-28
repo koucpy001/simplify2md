@@ -60,19 +60,52 @@ Intent 解析为纯 JVM 逻辑（`binding/IntentRouter.kt` + `IntentRouterTest` 
 
 ## `@bridge` 导出符号核对
 
-两平台导出集合必须严格相等，共 **20** 个运行时符号（类型导出不计入）：
+两平台导出集合必须严格相等，共 **30** 个运行时符号（类型导出不计入）：
 
-- **17** 个 App 函数：`OpenFile`、`SaveFile`、`PickSavePath`、`LoadImageForSrc`、`ReadFileAt`、
+- **27** 个 App 函数：`OpenFile`、`SaveFile`、`PickSavePath`、`LoadImageForSrc`、`ReadFileAt`、
   `GetRecents`、`GetStartupFile`、`RemoveRecent`、`SetDirty`、`SetTitle`、`ConfirmExit`、
-  `CheckForUpdate`、`SaveDraft`、`LoadDraft`、`ListDrafts`、`ClearDraft`、`ClearRecents`
+  `CheckForUpdate`、`SaveDraft`、`LoadDraft`、`ListDrafts`、`ClearDraft`、`ClearRecents`、
+  `GetFileState`、`CreateBackup`、`ListBackups`、`LoadBackup`、`SetImmersive`、`SaveImageAs`、
+  `RevealImage`、`SaveHtmlExport`、`SavePdfExport`、`SaveZipExport`
 - **+1** `EventsOn`（JS 本地事件注册表）
 - **+1** `BrowserOpenURL`（同样经 `__bridgeCall` 分派，但计入 runtime 符号）
 - **+1** `notifyBridgeReady`（独立 `__bridgeReady` 接口方法；桌面为 no-op）
 
-`17 + 1 + 1 + 1 = 20`。`SetStartupArgs` 由 Go 导出但前端从未使用，**刻意不在** JS 桥与
-`BridgeMethods.WHITELIST` 中。Kotlin 侧 `BridgeMethods.WHITELIST` 为 **18** 个可经
-`__bridgeCall` 分派的名字（17 个 App 函数 + `BrowserOpenURL`），断言见
+`27 + 1 + 1 + 1 = 30`。`SetStartupArgs` 由 Go 导出但前端从未使用，**刻意不在** JS 桥与
+`BridgeMethods.WHITELIST` 中。Kotlin 侧 `BridgeMethods.WHITELIST` 为 **28** 个可经
+`__bridgeCall` 分派的名字（27 个 App 函数 + `BrowserOpenURL`），断言见
 `android/app/src/test/.../BridgeMethodsTest.kt`。
+
+### 文件保护绑定（v0.4.0 P0-02/P0-03）
+
+| 绑定 | Android 语义 |
+|---|---|
+| `GetFileState(path)` | 流式计算文档当前字节的完整 SHA-256 与长度：`{exists, sha256, size}`；缺失为 `{exists:false, sha256:"", size:0}`，读取/权限异常以 `file-unreadable` 拒绝 |
+| `CreateBackup(path)` | 将当前磁盘原始字节写入 `filesDir/backups/<sha256(path)>-<数字毫秒>.bak`（独立于回滚用的 `filesDir/backup/`，绝不使用 `cacheDir`）；文档不存在为 no-op；每文档仅保留最近 5 份 |
+| `ListBackups(path)` | 返回 `[{id, createdAt, size}]`，按数字 id 倒序（最新在前） |
+| `LoadBackup(path, id)` | 仅接受 1–18 位数字 id（防路径穿越），返回 `{id, createdAt, content, encoding, newline}`；编码/换行按与 `ReadFileAt` 相同的检测还原 |
+
+`OpenFile`/`ReadFileAt` 额外返回原始字节的 `sha256` 作为保存冲突基线；保存前前端以内容哈希（不依赖 mtime）比较，外部改写、删除或读取失败时提示取消 / 另存为 / 确认覆盖。历史备份通过“更多 → 备份与恢复”载入编辑器并标记未保存，保存前不修改原文件。实现位于 `storage/BackupHistoryStore.kt`、`storage/FileSafetyBindings.kt`，`BackupHistoryStoreTest`、`FileSafetyBindingsTest`、`SafBindingsTest` 覆盖。
+
+### 沉浸阅读与图片文件操作绑定（v0.4.0 P1-01/P1-03）
+
+| 绑定 | Android 语义 |
+|---|---|
+| `SetImmersive(enabled, keepAwake)` | `ImmersiveController` 在 `enabled=true` 时隐藏系统栏（`WindowInsetsControllerCompat.hide(systemBars)`，滑动临时呼出），按 `keepAwake` 设置 `FLAG_KEEP_SCREEN_ON`；`enabled=false` 恢复系统栏并清除常亮；`onPause` 总是释放常亮，`onResume`/窗口重获焦点时若沉浸仍活动则恢复隐藏与常亮，`onDestroy` 再次释放。前端删除或系统返回优先关闭浮层，随后 `SetImmersive(false, …)` 退出沉浸。 |
+| `SaveImageAs(src, mdUri, imageRoot, defaultName)` | 图片源按与 `LoadImageForSrc` 完全相同的 SAF/tree 授权规则解析（不发通用文件读取接口）；取得源字节后经 `ACTION_CREATE_DOCUMENT` 让用户选择目标并写入。取消返回 `""`；失败带稳定令牌 `image-save-unsupported` / `image-permission` / `image-load-failed` / `image-too-large` / `image-save-failed`；只接受 6 MB 内的本地图片，远程/data URL 不进入另存路径。 |
+| `RevealImage(src, mdUri, imageRoot)` | Windows 专用“打开所在目录”；Android 明确以 `image-reveal-unsupported` 拒绝，不扩大文件访问能力。 |
+
+`LoadImageForSrc` 结果在 `{url, mime}` 之外增加可选 `size`（原始字节数，无法取得时为 `null`），供查看器显示“可获取的文件大小”。公式查看器与查找替换为共享前端实现，没有新增 Android 原生绑定或事件；公式原文/行号通过渲染阶段的 `data-math-*` 属性随 HTML 传入查看器，查找替换的正则匹配在独立 Web Worker 中执行，前端输入法组合期跳过快捷键。实现位于 `binding/ImmersiveController.kt`、`image/ImageSaveStore.kt`、`image/ImageFileBindings.kt`、`image/AndroidImageGlue.kt`、`image/ImageResolver.kt`，对应 `ImmersiveControllerTest`、`ImageSaveStoreTest`、`RelativeImageResolverTest`、`BridgeMethodsTest`。
+
+### 离线 HTML / PDF 导出绑定（v0.4.0 P1-05/P1-06）
+
+| 绑定 | Android 语义 |
+|---|---|
+| `SaveHtmlExport(defaultName, html, sourceUri)` | 前端传入已完成离线自包含的 HTML（图片与 KaTeX 字体均为 `data:`，CSP 禁脚本与外部连接；Android 的临时 `/media/<token>` 图片在生成阶段用现有授权抓取后内联，不写入导出件）。经 `ACTION_CREATE_DOCUMENT`（`text/html`）让用户选择目标，以 UTF-8 写入。取消返回 `""`；`sourceUri` 与目标相同拒绝 `export-target-is-source`；失败 `export-permission` / `export-write-failed` 。仅向确认长度为零的可读写目标写入，失败不删除目标，可能留下空文件或部分内容；重叠请求以 `export-busy` 拒绝。 |
+| `SaveZipExport(defaultName, base64, sourceUri)` | 解码 ZIP，经 SAF 选择空目标写入。真机需复核中文路径、取消、权限撤销和未知文件长度。 |
+| `SavePdfExport(defaultName, html, sourceUri)` | 先由 `AndroidWebViewPdfRenderer` 在隐藏 WebView 中加载分页打印 HTML（通过进程内 `WebViewAssetLoader` 提供，合成域名不访问文件/网络；页内 CSP 禁脚本），等待图片完成与字体就绪，用 `WebView.createPrintDocumentAdapter` 按 A4、零页边距输出到应用缓存临时文件并校验 `%PDF-` 和 `%%EOF`，再经 SAF 选择并写入空目标。失败 `export-render-failed` / `export-write-failed`、取消 `""`；原有文件不会被触碰。`PrintDocumentCallbacks.java` 是访问 SDK 隐藏回调构造器的同包小助手（AOSP 运行时构造器为 public，仅 SDK stub 标记为包内可见）。 |
+
+导出流程不新增文件读取权限：图片仍走既有 `LoadImageForSrc` 解析/授权，目标只来自系统创建文档选择器；导出不写 Markdown 原件、不清草稿、不改保存基线或撤销历史。实现位于 `storage/ExportStore.kt`、`storage/ExportBindings.kt`、`storage/AndroidExportGlue.kt`、`android/print/PrintDocumentCallbacks.java`，单测见 `ExportStoreTest.kt` 与 `BridgeMethodsTest.kt`。
 
 ## 外部链接策略（`BrowserOpenURL`）
 
@@ -170,17 +203,23 @@ npm run build                  # 含 vue-tsc 类型检查
 # Windows 使用 Edge，其他环境需先运行 npx playwright-core install chromium
 node --test test-editor-ui.mjs test-built-paper.mjs
 npx tsx test-mobile-ui.ts      # 期望 "MOBILE UI OK: 11/11 cases hold."
-npx tsx test-bridge-parity.ts  # 两平台 @bridge 导出集合严格相等（20 个运行时符号）
-# 其余 10 个脚本同样逐个运行、逐个 exit 0：
+npx tsx test-bridge-parity.ts  # 两平台 @bridge 导出集合严格相等（30 个运行时符号）
+npx tsx test-file-safety.ts    # 备份开关、冲突判定、错误提示与草稿预览纯逻辑
+npx tsx test-immersive.ts      # 沉浸阅读指标与偏好纯逻辑
+npx tsx test-math-viewer.ts    # 公式查看器缩放 / 平移 / 源码定位纯逻辑
+npx tsx test-image-viewer.ts   # 图片图库顺序 / 旋转 / 另存命名纯逻辑
+npx tsx test-search.ts         # 查找替换引擎（正则、零长度、捕获组替换、作用域）
+npx tsx test-export.ts         # 导出命名 / 错误提示 / 单文件 HTML 与 A4 PDF 策略
+# 其余 11 个脚本同样逐个运行、逐个 exit 0：
 # test-pipeline / test-token-mapping / test-save-policy / test-paths / test-draft-binding /
-# test-bridge-events / test-ime-helper / test-open-text / test-rel-link / test-web-env
+# test-bridge-events / test-ime-helper / test-open-text / test-rel-link / test-web-env / test-v031
 ```
 
 `test-built-paper.mjs` 在浏览器中验证当前 `dist` 的字体、图片和保存重开，原生文件接口由测试模拟。要单独复测 Android 版本，先在前端目录执行 `npm run build -- --mode android`，再执行 `node --test test-built-paper.mjs`。
 
 Android（`android/`）：门禁即上节「构建与测试」给出的命令（`:app:testDebugUnitTest :app:lintDebug :app:assembleDebug`）；
 有签名材料时把 `:app:assembleDebug` 换成 `:app:assembleRelease`（材料缺失 + `-PrequireSigning=true` 必须 FAIL，属设计门禁）。
-要求 Kotlin 单测全部通过，lint 无错误并产出对应 APK。v0.3.1 复跑为 349 项单测全部通过、lint 0 错误；警告逐项评估与保留原因见[优化方案](../docs/optimization-plan.md)的 P2 节。真机兼容性复测仍需连接真机按下方 `[device]` 清单执行并记录设备/版本/APK。
+要求 Kotlin 单测全部通过，lint 无错误并产出对应 APK。v0.3.1 复跑为 349 项单测全部通过、lint 0 错误；v0.4.0 P0-02/P0-03 复跑为 362 项单测通过；v0.4.0 P1 复跑为 375 项单测通过；v0.4.0 P1-05/P1-06 复跑为 **387 项**单测全部通过（新增 10 项导出存储状态机单测）、lint 0 错误（保留 7 条既有警告，无新增），并成功执行 `:app:assembleDebug`（调试 APK 5,751,026 字节）。前端 v0.4.0 P1-05/P1-06 复跑为 19 个 `test-*.ts` 脚本通过、`test-editor-ui.mjs` 64 项与 `test-built-paper.mjs` 4 项通过，Android 模式构建产物测试 4 项通过。警告逐项评估与保留原因见[优化方案](../docs/optimization-plan.md)的 P2 节。真机兼容性复测仍需连接真机按下方 `[device]` 清单执行并记录设备/版本/APK。
 
 ### 手机端断言（360×800）
 
@@ -207,6 +246,12 @@ Android（`android/`）：门禁即上节「构建与测试」给出的命令（
 | 6 | 打开含宽表格的文档 → 表格**自身**横向滚动、不被裁剪；页面本身不出现横向溢出 |
 | 7 | 代码块的 `复制` 按钮在触屏上**常显**且可点（成功则提示"已复制"，被拒则"复制失败"） |
 | 8 | `查找` 栏停在屏幕底部、完整可点（"上一个 / 下一个 / 关闭"不被裁切） |
+| 9 | 更多 → 沉浸阅读：工具栏隐藏，轻触正文空白显隐工具栏；链接/公式/图片/选字拖拽不误触；HUD 显示章节/百分比/剩余时间，大纲入口可用 |
+| 10 | 沉浸阅读中按系统返回：先关闭菜单/查找/查看器/大纲等浮层，再退出沉浸并恢复原布局与阅读位置；开启屏幕常亮后退出或切后台释放 |
+| 11 | 阅读模式点公式/图片打开查看器：双指与双击缩放、拖动、切图/旋转/滑动；关闭后原文位置不变；缺图与公式错误可重试或定位 |
+| 12 | 查找替换：底部浮动栏与替换区在软键盘弹出时仍可见，当前匹配不被遮挡；输入法组词期间 Enter/Ctrl+H 等快捷键不误触，只读文档禁用替换 |
+| 13 | 更多 → 导出 HTML / 导出 PDF：缺图/无权限/远程图先列出原因，取消不改状态；继续后 PDF 对话框显示 A4 页数与缩放预览，320/360 宽不横向溢出，取消/失败保留脏标记与草稿 |
+| 14 | PDF 对话框修改页边距/页眉页脚文字/页码后预览即时更新，导出按钮关闭对话框并显示文件名；导出后撤销历史、草稿与保存冲突基线保持不变 |
 
 ### `[device]` 真机清单（按区域）
 
@@ -231,6 +276,12 @@ Android（`android/`）：门禁即上节「构建与测试」给出的命令（
 | 剪贴板与环境 | `isSecureContext` / `localStorage` / 代码块复制 / 相对链接打开 四项通过；剪贴板被拒时界面显示"复制失败" |
 | 更新检查 | 启动自动检查与手动"检查更新" → 有新版时弹出提示，点击经系统浏览器打开下载页 |
 | 触摸可达 | 无硬件键盘、仅触摸完成 打开→编辑→保存→查找→切换视图→退出；旋转后工具栏与内容不重叠 |
+| 沉浸阅读（P1-01） | 竖/横屏进出沉浸：系统栏隐藏/恢复，工具栏与侧栏隐藏，轻触空白显隐工具栏且链接/公式/图片/选字不误触；HUD 与安全区不被刘海/导航栏遮挡；常亮在退出、onPause 后释放，回前台恢复；返回键逐层关闭浮层后退出沉浸，布局/阅读位置保持 |
+| 图片另存与复制（P1-03） | 本地树授权图片点“另存为”→ 系统创建文档选择器→ 目标写入成功且原图不变；取消无异常；撤销树权限/只读目标显示权限或写入失败提示；复制图片成功/被拒提示准确；Android 不显示“打开所在目录”或提示仅 Windows 支持 |
+| 公式与图片手势（P1-02/P1-03） | 公式滚轮不适用，双指/双击缩放、拖动、重置、复制源码、错误定位到编辑源码在 WebView 与真机触控一致；图片滑动切图仅 1× 触发，放大拖动/双指不误切，旋转仅影响查看；缺图不崩溃；透明 PNG 深浅背景可辨 |
+| 输入法与查找替换（P1-04） | 360dp 与 320dp、横屏及软键盘弹出时浮动查找/替换栏不被键盘遮挡，当前匹配滚动到可见区；中文组词期间 Enter/快捷键不误触；只读文档替换禁用；替换后保存冲突与草稿行为保持 |
+| 离线 HTML 导出（P1-05） | 打开含 13 图/62 公式/中文路径的临时论文副本 → 更多 → 导出 HTML → SAF 选择目标保存；移开源目录、飞行模式/断网并用全新浏览器打开导出文件：13 图解码、62 公式及 KaTeX 字体正确、代码高亮/表格齐全、无脚本执行和外部请求；含活动 HTML 的文档不执行脚本；缺图/撤销树授权时列出原因，取消不改原文/脏标记/草稿/保存基线，继续则占位；目标重名由 SAF 处理，取消/写入失败有提示且原文件完好；重复点击只弹一次选择器 |
+| PDF 预览与导出（P1-06） | 更多 → 导出 PDF：预览 A4 页数与缩放页面，切换 10/15/20 mm 页边距、页眉/页脚文字、页码后预览同步；导出到 SAF 生成实际 PDF，用断网 PDF 阅读器核对首页、跨页处、末页：中文可读、代码高亮保留、普通图片/公式不跨页截断、超大图与宽表格适配纸张、长表格跨页重复表头；取消/渲染失败/写入失败不改原文与已有文件；导出后草稿、冲突检测、撤销均保持 |
 | 签名安装 | 安装已签名的 release 产物成功；证书非 debug（`release.yml` 内建 `apksigner` 门禁在 tag 上会拒绝 debug 证书） |
 
 ### 桌面 WebView2 复测（零回归）
@@ -244,7 +295,10 @@ Android（`android/`）：门禁即上节「构建与测试」给出的命令（
 | 大纲（展开） | 停靠式展开（非抽屉、无遮罩），宽 **220px**，正文相应变窄 |
 | 预览 | 分屏内边距为 `23px 28px 36px`，单栏正文居中，最大宽度 760px |
 | 分屏 | 大纲展开时编辑和预览各 530px，滚动双向同步。窗口缩窄到 790px 及以下时收起大纲，仍可手动打开 |
-| 编辑与快捷键 | `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+F` / `F3` / `Esc` 行为与改动前一致 |
+| 编辑与快捷键 | `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+F` / `Ctrl+H` / `F3` / `Esc` 行为与改动前一致；`F11` 沉浸模式往返全屏并恢复原布局与滚动位置，鼠标移至顶部显示工具栏，大纲可快速打开，退出后正文位置不变 |
+| 公式与图片查看器 | 点击公式打开查看器（滚轮/拖动/重置/源码/复制/错误定位），点击图片打开图库（方向键切图、缩放拖动、旋转、复制/另存为/打开所在目录、透明背景随主题），关闭后正文滚动位置不变 |
+| 查找替换 | 预览模式搜索渲染正文并禁用替换；编辑/分屏搜索源码，支持大小写/正则/单次与全部替换，全部替换一次撤销；非法正则/零长度匹配不卡死；只读文档禁止替换 |
+| 导出与 PDF 预览 | 更多菜单的导出 HTML / 导出 PDF 可用；导出 HTML 为单文件离线件（内联图片与 KaTeX 字体、无脚本/外链）；PDF 预览在 1280×800 下显示 A4 页面并随页边距/页眉页脚/页码更新；取消/渲染失败不改原文与目标文件 |
 
 ### 记录要求
 

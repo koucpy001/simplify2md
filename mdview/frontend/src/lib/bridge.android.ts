@@ -14,11 +14,14 @@
 //                    window.__bridgeEmit(name, payloadJson)
 //                    window.__bridgeReset()
 //
-// The 20 exported symbols are identical to bridge.wails.ts; test-bridge-parity.ts
+// The 30 exported symbols are identical to bridge.wails.ts; test-bridge-parity.ts
 // enforces that.
 
 import type {
+  BackupContentLike,
+  BackupInfoLike,
   DraftInfoLike,
+  FileStateLike,
   ImageDataLike,
   OpenResultLike,
   RecentEntryLike,
@@ -26,7 +29,10 @@ import type {
 } from './bridge.types'
 
 export type {
+  BackupContentLike,
+  BackupInfoLike,
   DraftInfoLike,
+  FileStateLike,
   ImageDataLike,
   OpenResultLike,
   RecentEntryLike,
@@ -137,7 +143,7 @@ if (typeof window !== 'undefined') {
   }
 }
 
-// ---- the 17 App functions ---------------------------------------------------
+// ---- the 27 App functions ---------------------------------------------------
 
 export function OpenFile(): Promise<OpenResultLike> {
   return bridgeCall<OpenResultLike>('OpenFile', [])
@@ -205,6 +211,51 @@ export function ClearDraft(key: string): Promise<void> {
 
 export function ClearRecents(): Promise<void> {
   return bridgeCall<void>('ClearRecents', [])
+}
+
+export function GetFileState(path: string): Promise<FileStateLike> {
+  return bridgeCall<FileStateLike>('GetFileState', [path])
+}
+
+export function CreateBackup(path: string): Promise<void> {
+  return bridgeCall<void>('CreateBackup', [path])
+}
+
+export function ListBackups(path: string): Promise<BackupInfoLike[]> {
+  return bridgeCall<BackupInfoLike[]>('ListBackups', [path])
+}
+
+export function LoadBackup(path: string, id: string): Promise<BackupContentLike> {
+  return bridgeCall<BackupContentLike>('LoadBackup', [path, id])
+}
+
+export function SetImmersive(enabled: boolean, keepAwake: boolean): Promise<void> {
+  return bridgeCall<void>('SetImmersive', [enabled, keepAwake])
+}
+
+export function SaveImageAs(
+  src: string,
+  filePath: string,
+  imageRoot: string,
+  defaultName: string,
+): Promise<string> {
+  return bridgeCall<string>('SaveImageAs', [src, filePath, imageRoot, defaultName])
+}
+
+export function RevealImage(src: string, filePath: string, imageRoot: string): Promise<void> {
+  return bridgeCall<void>('RevealImage', [src, filePath, imageRoot])
+}
+
+export function SaveZipExport(defaultName: string, encoded: string, sourcePath: string): Promise<string> {
+  return bridgeCall<string>('SaveZipExport', [defaultName, encoded, sourcePath])
+}
+
+export function SaveHtmlExport(defaultName: string, html: string, sourcePath: string): Promise<string> {
+  return bridgeCall<string>('SaveHtmlExport', [defaultName, html, sourcePath])
+}
+
+export function SavePdfExport(defaultName: string, html: string, sourcePath: string): Promise<string> {
+  return bridgeCall<string>('SavePdfExport', [defaultName, html, sourcePath])
 }
 
 // ---- the 2 runtime symbols + the ready handshake ----------------------------

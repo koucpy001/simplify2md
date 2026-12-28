@@ -14,7 +14,7 @@
 //                         the Kotlin routing are completed by todo 18)
 //
 // `mdview:ime` and `mdview:open-text` are EVENT names, not bridge functions:
-// the frozen 20-symbol `@bridge` export set is unchanged.
+// the fixed `@bridge` export set changes only when a new cross-platform binding is added.
 
 // Shape shared by both `@bridge` shims (wailsjs runtime + android EventsOn).
 export type EventsOnLike = (eventName: string, callback: (...data: any[]) => void) => void

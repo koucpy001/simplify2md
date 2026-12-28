@@ -38,8 +38,17 @@ fun interface ChildDocumentUriBuilder {
     fun build(treeUri: String, childDocumentId: String): String
 }
 
-/** What `LoadImageForSrc` returns: a token URL the WebView streams, never base64. */
-data class ResolvedImage(val url: String, val mime: String)
+/**
+ * What `LoadImageForSrc` returns: a token URL the WebView streams, never base64.
+ * [uri] and [size] are internal metadata for file operations (save as) and the
+ * viewer's "file size when available" display; they stay out of the JS shape.
+ */
+data class ResolvedImage(
+    val url: String,
+    val mime: String,
+    val uri: String = "",
+    val size: Long? = null,
+)
 
 /** Extension → MIME fallback when the provider reports nothing useful. */
 object ImageMimeTypes {
@@ -181,7 +190,7 @@ class RelativeImageResolver(
         val mime = providerMime ?: ImageMimeTypes.fromName(relative)
         if (!mime.startsWith("image/")) throw BridgeException(ImageTokens.UNSUPPORTED_FORMAT)
         val token = tokens.register(childUri, mime)
-        return ResolvedImage(url = endpointBase + token, mime = mime)
+        return ResolvedImage(url = endpointBase + token, mime = mime, uri = childUri, size = size)
     }
 
     companion object {

@@ -5,7 +5,7 @@
 // 1280x800 against the simulated desktop @bridge, using repeated headings,
 // bold text and inline code. Reports open latency (trigger -> preview contains
 // the end marker + two animation frames) and edit-to-preview latency (keystroke
-// -> preview contains the inserted token, including the 200ms debounce).
+// -> preview contains the inserted token, including the preview debounce).
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 
@@ -120,7 +120,7 @@ try {
       }
 
       // Warmup opens.
-      for (let i = 0; i < Math.min(2, WARMUP); i++) await openOnce()
+      for (let i = 0; i < WARMUP; i++) await openOnce()
       const openTimes = []
       for (let i = 0; i < RUNS; i++) openTimes.push(await openOnce())
 

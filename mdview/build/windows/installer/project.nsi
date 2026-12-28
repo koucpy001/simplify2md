@@ -87,6 +87,37 @@ Function .onInit
    !insertmacro wails.checkArchitecture
 FunctionEnd
 
+# Keep the original handler across upgrades. The generated Wails macro
+# overwrites its backup on every install, including a repair install.
+!macro registerMarkdown EXT
+    !define CLASSNAME "simplify2md.${EXT}"
+    ReadRegStr $1 SHELL_CONTEXT "Software\Classes\.${EXT}" ""
+    ReadRegStr $2 SHELL_CONTEXT "Software\Classes\.${EXT}" "${CLASSNAME}_backup"
+    !insertmacro APP_ASSOCIATE "${EXT}" "${CLASSNAME}" "Markdown 文档 (simplify2md)" "$INSTDIR\md.ico" "Open with ${INFO_PRODUCTNAME}" '"$INSTDIR\${PRODUCT_EXECUTABLE}" "%1"'
+    ${If} $1 == "${CLASSNAME}"
+        WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}" "${CLASSNAME}_backup" "$2"
+    ${EndIf}
+    !undef CLASSNAME
+!macroend
+
+!macro unregisterMarkdown EXT
+    !define CLASSNAME "simplify2md.${EXT}"
+    ReadRegStr $0 SHELL_CONTEXT "Software\Classes\.${EXT}" ""
+    ${If} $0 == "${CLASSNAME}"
+        ReadRegStr $1 SHELL_CONTEXT "Software\Classes\.${EXT}" "${CLASSNAME}_backup"
+        ${If} $1 == ""
+        ${OrIf} $1 == "${CLASSNAME}"
+            DeleteRegValue SHELL_CONTEXT "Software\Classes\.${EXT}" ""
+        ${Else}
+            WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}" "" "$1"
+        ${EndIf}
+    ${EndIf}
+    DeleteRegValue SHELL_CONTEXT "Software\Classes\.${EXT}" "${CLASSNAME}_backup"
+    DeleteRegKey /ifempty SHELL_CONTEXT "Software\Classes\.${EXT}"
+    DeleteRegKey SHELL_CONTEXT "Software\Classes\${CLASSNAME}"
+    !undef CLASSNAME
+!macroend
+
 Section
     !insertmacro wails.setShellContext
 
@@ -99,8 +130,11 @@ Section
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
 
-    !insertmacro wails.associateFiles
+    File "..\md.ico"
+    !insertmacro registerMarkdown "md"
+    !insertmacro registerMarkdown "markdown"
     !insertmacro wails.associateCustomProtocols
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
     !insertmacro wails.writeUninstaller
 SectionEnd
@@ -108,15 +142,18 @@ SectionEnd
 Section "uninstall"
     !insertmacro wails.setShellContext
 
-    RMDir /r "$AppData\${PRODUCT_EXECUTABLE}" # Remove the WebView2 DataPath
-
-    RMDir /r $INSTDIR
+    # A custom install folder may also contain user documents.
+    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}"
+    Delete "$INSTDIR\md.ico"
 
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
 
-    !insertmacro wails.unassociateFiles
+    !insertmacro unregisterMarkdown "md"
+    !insertmacro unregisterMarkdown "markdown"
     !insertmacro wails.unassociateCustomProtocols
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
     !insertmacro wails.deleteUninstaller
+    RMDir "$INSTDIR"
 SectionEnd

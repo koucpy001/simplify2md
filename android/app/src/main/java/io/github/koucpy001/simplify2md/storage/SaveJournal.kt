@@ -30,8 +30,9 @@ import java.security.MessageDigest
 /** Lower-case hex SHA-256. The only integrity primitive used by the journal. */
 object Sha256 {
 
-    fun hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    fun hex(bytes: ByteArray): String = digestHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    internal fun digestHex(digest: ByteArray): String {
         val out = StringBuilder(digest.size * 2)
         for (b in digest) {
             val v = b.toInt() and 0xFF

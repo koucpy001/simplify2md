@@ -1,8 +1,8 @@
 // Parity gate for the `@bridge` shim (plan todo 6 / Verification strategy).
 //
 // The desktop and Android shims MUST expose exactly the same runtime value
-// exports: the fixed 20-symbol contract
-//   - 17 App functions
+// exports: the fixed 30-symbol contract
+//   - 27 App functions
 //   - EventsOn
 //   - BrowserOpenURL
 //   - notifyBridgeReady
@@ -23,19 +23,29 @@ const EXPECTED: string[] = [
   'ClearDraft',
   'ClearRecents',
   'ConfirmExit',
+  'CreateBackup',
   'EventsOn',
+  'GetFileState',
   'GetRecents',
   'GetStartupFile',
+  'ListBackups',
   'ListDrafts',
+  'LoadBackup',
   'LoadDraft',
   'LoadImageForSrc',
   'OpenFile',
   'PickSavePath',
   'ReadFileAt',
   'RemoveRecent',
+  'RevealImage',
   'SaveDraft',
   'SaveFile',
+  'SaveHtmlExport',
+  'SaveImageAs',
+  'SavePdfExport',
+  'SaveZipExport',
   'SetDirty',
+  'SetImmersive',
   'SetTitle',
   'notifyBridgeReady',
 ].sort()
@@ -49,12 +59,12 @@ function runtimeExports(mod: object): string[] {
 const wails = runtimeExports(wailsBridge)
 const android = runtimeExports(androidBridge)
 
-console.log('expected (20): ' + EXPECTED.join(', '))
+console.log('expected (30): ' + EXPECTED.join(', '))
 console.log('wails   (' + wails.length + '): ' + wails.join(', '))
 console.log('android (' + android.length + '): ' + android.join(', '))
 
-assert.deepStrictEqual(wails, EXPECTED, 'bridge.wails.ts runtime exports must equal the 20-symbol contract')
-assert.deepStrictEqual(android, EXPECTED, 'bridge.android.ts runtime exports must equal the 20-symbol contract')
+assert.deepStrictEqual(wails, EXPECTED, 'bridge.wails.ts runtime exports must equal the 30-symbol contract')
+assert.deepStrictEqual(android, EXPECTED, 'bridge.android.ts runtime exports must equal the 30-symbol contract')
 assert.deepStrictEqual(wails, android, 'both @bridge shims must export the identical runtime set')
 
 for (const [label, mod] of [['wails', wailsBridge], ['android', androidBridge]] as const) {
@@ -65,4 +75,4 @@ for (const [label, mod] of [['wails', wailsBridge], ['android', androidBridge]] 
 }
 
 console.log('')
-console.log('PARITY OK: both @bridge shims export the identical 20-symbol runtime set.')
+console.log('PARITY OK: both @bridge shims export the identical 30-symbol runtime set.')

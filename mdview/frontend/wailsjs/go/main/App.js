@@ -18,6 +18,14 @@ export function ConfirmExit() {
   return window['go']['main']['App']['ConfirmExit']();
 }
 
+export function CreateBackup(arg1) {
+  return window['go']['main']['App']['CreateBackup'](arg1);
+}
+
+export function GetFileState(arg1) {
+  return window['go']['main']['App']['GetFileState'](arg1);
+}
+
 export function GetRecents() {
   return window['go']['main']['App']['GetRecents']();
 }
@@ -26,8 +34,16 @@ export function GetStartupFile() {
   return window['go']['main']['App']['GetStartupFile']();
 }
 
+export function ListBackups(arg1) {
+  return window['go']['main']['App']['ListBackups'](arg1);
+}
+
 export function ListDrafts() {
   return window['go']['main']['App']['ListDrafts']();
+}
+
+export function LoadBackup(arg1, arg2) {
+  return window['go']['main']['App']['LoadBackup'](arg1, arg2);
 }
 
 export function LoadDraft(arg1) {
@@ -54,6 +70,10 @@ export function RemoveRecent(arg1) {
   return window['go']['main']['App']['RemoveRecent'](arg1);
 }
 
+export function RevealImage(arg1, arg2, arg3) {
+  return window['go']['main']['App']['RevealImage'](arg1, arg2, arg3);
+}
+
 export function SaveDraft(arg1, arg2) {
   return window['go']['main']['App']['SaveDraft'](arg1, arg2);
 }
@@ -62,8 +82,28 @@ export function SaveFile(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['SaveFile'](arg1, arg2, arg3, arg4);
 }
 
+export function SaveHtmlExport(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SaveHtmlExport'](arg1, arg2, arg3);
+}
+
+export function SaveImageAs(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['SaveImageAs'](arg1, arg2, arg3, arg4);
+}
+
+export function SavePdfExport(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SavePdfExport'](arg1, arg2, arg3);
+}
+
+export function SaveZipExport(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SaveZipExport'](arg1, arg2, arg3);
+}
+
 export function SetDirty(arg1) {
   return window['go']['main']['App']['SetDirty'](arg1);
+}
+
+export function SetImmersive(arg1, arg2) {
+  return window['go']['main']['App']['SetImmersive'](arg1, arg2);
 }
 
 export function SetStartupArgs(arg1) {

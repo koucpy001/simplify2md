@@ -19,7 +19,10 @@ import {
 } from '../../wailsjs/go/main/App'
 import type { main } from '../../wailsjs/go/models'
 import type {
+  BackupContentLike,
+  BackupInfoLike,
   DraftInfoLike,
+  FileStateLike,
   ImageDataLike,
   OpenResultLike,
   RecentEntryLike,
@@ -32,22 +35,35 @@ export {
   ClearDraft,
   ClearRecents,
   ConfirmExit,
+  CreateBackup,
+  GetFileState,
   GetStartupFile,
+  ListBackups,
   ListDrafts,
+  LoadBackup,
   LoadDraft,
   LoadImageForSrc,
   PickSavePath,
   RemoveRecent,
+  RevealImage,
   SaveDraft,
   SaveFile,
+  SaveHtmlExport,
+  SaveImageAs,
+  SavePdfExport,
+  SaveZipExport,
   SetDirty,
+  SetImmersive,
   SetTitle,
 } from '../../wailsjs/go/main/App'
 export { EventsOn, BrowserOpenURL } from '../../wailsjs/runtime/runtime'
 
 // Unified types are re-exported so App.vue can `import type { ... } from '@bridge'`.
 export type {
+  BackupContentLike,
+  BackupInfoLike,
   DraftInfoLike,
+  FileStateLike,
   ImageDataLike,
   OpenResultLike,
   RecentEntryLike,
@@ -69,6 +85,7 @@ function toOpenResult(r: main.OpenResult): OpenResultLike {
     content: r.content,
     encoding: r.encoding,
     newline: r.newline,
+    sha256: r.sha256,
     readonly: false,
     name: baseName(r.path),
   }
@@ -91,7 +108,7 @@ export async function GetRecents(): Promise<RecentEntryLike[]> {
 }
 
 // Desktop has no startup-ready handshake: the Wails runtime exists before the
-// page script runs, so there is nothing to signal. Part of the fixed 20-symbol
+// page script runs, so there is nothing to signal. Part of the fixed 30-symbol
 // cross-platform contract (Android forwards this to window.__bridge.__bridgeReady).
 export function notifyBridgeReady(): void {
   // intentionally empty on desktop

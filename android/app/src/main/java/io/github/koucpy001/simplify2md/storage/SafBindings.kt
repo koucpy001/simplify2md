@@ -19,10 +19,11 @@ import org.json.JSONObject
  * the `@bridge` shim's `OpenResultLike` consumes:
  *
  * ```
- * { path, content, encoding, newline, name, readonly }
+ * { path, content, encoding, newline, sha256, name, readonly }
  * ```
  *
- * `path` is the document URI on Android, `name` is the provider DISPLAY_NAME
+ * `path` is the document URI on Android, `sha256` is the raw on-disk bytes
+ * hash (save-conflict baseline), `name` is the provider DISPLAY_NAME
  * (falsy when absent) and `readonly` is the missing-FLAG_SUPPORTS_WRITE state.
  * `ReadFileAt` re-derives `name`/`readonly` through [SafStore.describe], so
  * reopening from recents keeps both.
@@ -114,6 +115,7 @@ class SafBindings(
             .put(KEY_CONTENT, decoded.content)
             .put(KEY_ENCODING, decoded.encoding)
             .put(KEY_NEWLINE, EncodingCodec.detectNewline(bytes))
+            .put(KEY_SHA256, Sha256.hex(bytes))
             .put(KEY_NAME, doc.name)
             .put(KEY_READONLY, doc.readonly)
     }
@@ -123,6 +125,7 @@ class SafBindings(
         const val KEY_CONTENT = "content"
         const val KEY_ENCODING = "encoding"
         const val KEY_NEWLINE = "newline"
+        const val KEY_SHA256 = "sha256"
         const val KEY_NAME = "name"
         const val KEY_READONLY = "readonly"
     }

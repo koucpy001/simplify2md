@@ -23,6 +23,8 @@ class FakeBackupFileSystem : BackupFileSystem {
 
     override fun read(name: String): ByteArray? = blobs[name]?.copyOf()
 
+    override fun size(name: String): Long = blobs[name]?.size?.toLong() ?: -1L
+
     override fun writeAtomic(name: String, bytes: ByteArray) {
         if (failWriteOn != null && name.contains(failWriteOn!!)) throw IOException("write failed: $name")
         blobs[name] = bytes.copyOf()

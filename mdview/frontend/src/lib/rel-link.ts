@@ -12,7 +12,7 @@
 // itself tree-formed (i.e. the app is operating inside a granted tree); a plain
 // `content://…/document/<id>` URI (the normal ACTION_OPEN_DOCUMENT result)
 // carries no tree, and the frontend cannot learn the granted tree through the
-// frozen 20-symbol bridge — so the resolver answers with a status-bar prompt
+// fixed @bridge export set — so the resolver answers with a status-bar prompt
 // guiding the user to authorize the folder instead of silently doing nothing.
 //
 // Security: a hostile link (`../../`, encoded escapes, absolute paths) can never

@@ -16,6 +16,7 @@ const icons = {
   ok: 'M4 12l5 5L20 6',
   close: 'M5 5l14 14M5 19L19 5',
   update: 'M4 11a8 8 0 1 1 2 6M4 4v7h7',
+  export: 'M12 3v12m-5-5l5 5l5-5M4 19h16',
 }
 defineProps<{ name: keyof typeof icons }>()
 </script>

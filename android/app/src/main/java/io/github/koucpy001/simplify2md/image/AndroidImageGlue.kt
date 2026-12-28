@@ -8,6 +8,9 @@ import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import io.github.koucpy001.simplify2md.storage.AndroidSafLauncher
+import io.github.koucpy001.simplify2md.storage.readCapped
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -202,3 +205,70 @@ fun treeDocumentIdOf(uri: String): String? = runCatching {
 fun authorityOf(uri: String): String? = runCatching {
     if (uri.isBlank()) null else Uri.parse(uri).authority
 }.getOrNull()
+
+/** Fixed request code for the image save-as destination picker (P1-03). */
+const val IMAGE_SAVE_REQUEST_CODE: Int = 0x5AF2
+
+/** Reads the bytes of an app-resolved image URI under the same size cap. */
+class AndroidImageBytesReader(
+    private val resolver: ContentResolver,
+    private val maxBytes: Long = RelativeImageResolver.MAX_IMAGE_BYTES,
+) : ImageBytesReader {
+    override fun read(uri: String): ByteArray =
+        resolver.openInputStream(Uri.parse(uri))?.use { readCapped(it, maxBytes) }
+            ?: throw IOException("cannot open image stream")
+}
+
+/** Writes image bytes to the SAF document chosen by ACTION_CREATE_DOCUMENT. */
+class AndroidImageDocumentWriter(private val resolver: ContentResolver) : ImageDocumentWriter {
+    override fun write(uri: String, bytes: ByteArray) {
+        val out = resolver.openOutputStream(Uri.parse(uri), "wt")
+            ?: throw IOException("cannot open output stream")
+        out.use {
+            it.write(bytes)
+            it.flush()
+        }
+    }
+}
+
+/**
+ * `ACTION_CREATE_DOCUMENT` launcher for image save-as. Uses a dedicated request
+ * code routed by MainActivity.onActivityResult; cancel resolves null.
+ */
+class AndroidImageSaveLauncher(
+    private val activity: Activity,
+    private val requestCode: Int = IMAGE_SAVE_REQUEST_CODE,
+) : ImageSaveLauncher {
+
+    @Volatile
+    private var pending: CompletableDeferred<String?>? = null
+
+    override suspend fun createDocument(defaultName: String, mime: String): String? {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mime.ifBlank { "application/octet-stream" }
+            putExtra(Intent.EXTRA_TITLE, defaultName)
+            addFlags(AndroidSafLauncher.SAF_GRANT_FLAGS)
+        }
+        val deferred = CompletableDeferred<String?>()
+        pending = deferred
+        return try {
+            try {
+                withContext(Dispatchers.Main) { activity.startActivityForResult(intent, requestCode) }
+            } catch (_: ActivityNotFoundException) {
+                return null
+            }
+            deferred.await()
+        } finally {
+            pending = null
+        }
+    }
+
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode != this.requestCode) return false
+        val deferred = pending ?: return true
+        val uri = if (resultCode == Activity.RESULT_OK) data?.data?.toString() else null
+        deferred.complete(uri?.takeIf { it.isNotBlank() })
+        return true
+    }
+}

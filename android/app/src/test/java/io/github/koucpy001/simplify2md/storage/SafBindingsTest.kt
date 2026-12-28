@@ -93,6 +93,10 @@ class SafBindingsTest {
         assertEquals("lf", json.getString(SafBindings.KEY_NEWLINE))
         assertEquals("cloud.md", json.getString(SafBindings.KEY_NAME))
         assertTrue(json.getBoolean(SafBindings.KEY_READONLY))
+        assertEquals(
+            Sha256.hex("café".toByteArray(Charsets.UTF_8)),
+            json.getString(SafBindings.KEY_SHA256),
+        )
     }
 
     @Test

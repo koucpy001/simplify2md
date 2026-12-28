@@ -30,10 +30,17 @@ import java.security.MessageDigest
  * exactly the storage a crash-recovery snapshot must not use.
  */
 
-/** [`BackupFileSystem`] over `filesDir/backup/` with temp + rename writes. */
-class AndroidBackupFileSystem(filesDir: File) : BackupFileSystem {
+/**
+ * [`BackupFileSystem`] over `filesDir/<dirName>/` with temp + rename writes.
+ * Save rollback uses `backup/` (the default); pre-overwrite history uses a
+ * separate `backups/` namespace so the two formats never collide.
+ */
+class AndroidBackupFileSystem(
+    filesDir: File,
+    dirName: String = BackupPaths.DIR_NAME,
+) : BackupFileSystem {
 
-    private val dir = File(filesDir, BackupPaths.DIR_NAME)
+    private val dir = File(filesDir, dirName)
 
     init {
         if (!dir.exists()) dir.mkdirs()
@@ -47,6 +54,11 @@ class AndroidBackupFileSystem(filesDir: File) : BackupFileSystem {
         val file = File(dir, name)
         if (!file.exists()) return null
         return FileInputStream(file).use { it.readBytes() }
+    }
+
+    override fun size(name: String): Long {
+        val file = File(dir, name)
+        return if (file.isFile) file.length() else -1L
     }
 
     override fun writeAtomic(name: String, bytes: ByteArray) {
@@ -114,19 +126,6 @@ class AndroidSaveDocumentIo(private val resolver: ContentResolver) : DocumentRea
         return OpenedWrite(WriteMode.LEGACY_W, ParcelWriteChannel(legacy))
     }
 
-    private fun fingerprintOf(input: InputStream): DocumentFingerprint {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(BUFFER_SIZE)
-        var len = 0L
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            digest.update(buffer, 0, read)
-            len += read
-        }
-        return DocumentFingerprint(len, Sha256.hex(digest.digest()))
-    }
-
     private class ParcelWriteChannel(private val pfd: ParcelFileDescriptor) : DocumentWriteChannel {
 
         private val out = FileOutputStream(pfd.fileDescriptor)
@@ -161,7 +160,20 @@ class AndroidSaveDocumentIo(private val resolver: ContentResolver) : DocumentRea
         }
     }
 
-    private companion object {
-        const val BUFFER_SIZE = 8 * 1024
+    companion object {
+        private const val BUFFER_SIZE = 8 * 1024
+
+        internal fun fingerprintOf(input: InputStream): DocumentFingerprint {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(BUFFER_SIZE)
+            var len = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+                len += read
+            }
+            return DocumentFingerprint(len, Sha256.digestHex(digest.digest()))
+        }
     }
 }
