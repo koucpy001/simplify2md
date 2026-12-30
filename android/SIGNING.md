@@ -161,9 +161,7 @@ build-windows (windows-latest) ─┐
 build-android (ubuntu-latest)  ─┘
 ```
 
-**要消除的问题**：当前 `release.yml` 是单个 `windows-latest` job 直接创建 Release；
-若让 Android 也去创建，就会出现"两个工作流各自争抢创建 Release"的竞态。
-改成"两个构建并行 + 唯一 publish 串行"即可根除，**不需要**"N 次轮询重试"这类非确定性做法。
+两个构建任务并行，只有 publish 任务创建 Release。
 
 ### 必须保留 / 不得改动
 
@@ -175,7 +173,7 @@ build-android (ubuntu-latest)  ─┘
 - `gh release create` **只允许出现在 `publish` 中一次**；
 - tag 构建**绝不产出 unsigned**。
 
-### 关键步骤（完整 YAML 见下一节）
+### 关键步骤
 
 - `build-android`：先预检 `ANDROID_KEYSTORE_BASE64` 非空（为空即 fail），
   再解码到临时文件，然后
@@ -183,268 +181,17 @@ build-android (ubuntu-latest)  ─┘
   前端构建由 todo 3 的 Gradle 任务 `stageFrontendAssets` 唯一负责
   （与 `android-ci.yml` 同一设计，不重复 `npm ci`）。
 - `publish`：`needs: [build-windows, build-android]`，用 `actions/download-artifact`
-  显式取回 `release-notes.md` 与各产物；按 tag 计算 `LATEST_FLAG`：
-  匹配 `^v[0-9]+\.[0-9]+\.[0-9]+$` 用 `--latest`，否则 `--prerelease`
-  （**不得把预发布标记为 Latest**）。
+  显式取回 `release-notes.md` 与各产物，再运行[发布脚本](../.github/scripts/publish.sh)。
+  [工作流](../.github/workflows/release.yml)只在标签推送时触发。
+- 同名版本或草稿已存在、查询失败时停止。检查现有版本及附件后再决定下一步，工作流不会自动删除已有发布。
+- 仓库变量 `RELEASE_DRAFT_TAG` 仅在与标签完全相同时生效。RC 草稿同时保留预发布标记。
 
-### 完整 YAML
+| 标签示例 | 直接发布 | 命中草稿变量 |
+| --- | --- | --- |
+| v0.4.1 | `--latest` | `--draft` |
+| v0.4.1-rc3 | `--prerelease` | `--prerelease --draft` |
 
-```yaml
-name: Release
-
-# 推送 v* 标签触发：两个构建 job 并行，唯一 publish job 串行创建 Release。
-on:
-  push:
-    tags: ['v*']
-
-permissions:
-  contents: write
-
-jobs:
-  build-windows:
-    name: Windows portable + NSIS installer
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0          # 完整历史：release-notes 需要 git describe/log
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.25'
-          cache-dependency-path: mdview/go.sum
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: mdview/frontend/package-lock.json
-
-      - name: Frontend typecheck + build
-        working-directory: mdview/frontend
-        run: |
-          npm ci
-          npm run build
-
-      - name: Install Wails CLI
-        shell: pwsh
-        run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
-          Add-Content $env:GITHUB_PATH "$(go env GOPATH)\bin"
-
-      - name: Install NSIS
-        shell: pwsh
-        run: |
-          choco install nsis -y --no-progress
-          Add-Content $env:GITHUB_PATH "C:\Program Files (x86)\NSIS"
-
-      # -s 跳过 wails 自带 frontend 步骤（上一步已构建）。与原实现完全一致。
-      - name: Build portable exe + NSIS installer
-        shell: bash
-        working-directory: mdview
-        run: wails build -nsis -s -ldflags "-X main.appVersion=$GITHUB_REF_NAME"
-
-      # release-notes 在此生成（本 job 有完整 git 历史），作为 artifact 传给 publish。
-      - name: Build release notes
-        shell: bash
-        run: |
-          {
-            echo "## 下载"
-            echo ""
-            echo "| 文件 | 说明 |"
-            echo "|---|---|"
-            echo "| \`simplify2md-amd64-installer.exe\` | 安装版：开始菜单/桌面快捷方式、卸载器、注册 .md/.markdown 文件关联 |"
-            echo "| \`simplify2md.exe\` | 便携版：单文件，拷贝即用 |"
-            echo "| \`simplify2md-${GITHUB_REF_NAME}.apk\` | Android 版 |"
-            echo ""
-            echo "两个 Windows 版本均未签名，首次运行如遇 SmartScreen 提示，选择“更多信息 → 仍要运行”。WebView2 运行时 Windows 10/11 自带。"
-            echo ""
-            echo "## 更新内容"
-            echo ""
-            prev=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
-            if [ -n "$prev" ]; then
-              git log --pretty=format:'- %s' "$prev..$GITHUB_REF_NAME"
-            else
-              git log --pretty=format:'- %s' "$GITHUB_REF_NAME"
-            fi
-          } > release-notes.md
-
-      # 上传前先平铺到统一 staging 目录：upload-artifact@v4 对多个不同层级的路径
-      # 会按最小公共祖先（仓库根）保留目录结构，直接上传会让 publish 下载出
-      # dist/mdview/build/bin/… 的嵌套布局（v0.3.0-rc1 首跑 publish 即因此失败）。
-      - name: Stage Windows artifacts
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp mdview/build/bin/simplify2md.exe dist/
-          cp mdview/build/bin/simplify2md-amd64-installer.exe dist/
-          cp release-notes.md dist/
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-dist
-          path: dist
-
-  build-android:
-    name: Android signed release APK
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      # SDK 安装与 .github/workflows/android-ci.yml 保持一致：必须显式传 packages，
-      # 否则 action 走默认行为尝试安装早已下架的 `tools` 包并失败
-      # （"Failed to find package 'tools'"，v0.3.0-rc1 首跑即因此变红）。
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools'
-          accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: false
-
-      # setup-android 不会导出 SDK 根路径；与 android-ci.yml 相同地归一化两个变量名。
-      - name: Export ANDROID_HOME / ANDROID_SDK_ROOT
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
-          test -d "$SDK_ROOT"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "Android SDK root: $SDK_ROOT"
-
-      - name: Install Android SDK packages
-        run: |
-          yes | sdkmanager --sdk_root="$ANDROID_SDK_ROOT" --licenses > /dev/null
-          sdkmanager --sdk_root="$ANDROID_SDK_ROOT" --install \
-            "platforms;android-36" "build-tools;36.0.0"
-
-      # 缺 Secret 直接 fail —— 绝不在 tag 上产出 unsigned 发布产物。
-      - name: Precheck signing secret
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          set -euo pipefail
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::error::ANDROID_KEYSTORE_BASE64 is not configured — refusing to build an unsigned release"
-            exit 1
-          fi
-
-      - name: Decode keystore
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          set -euo pipefail
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-
-      # 前端构建由 todo 3 的 Gradle 任务 stageFrontendAssets 唯一负责（与 android-ci.yml 同设计）。
-      - name: Build signed release APK
-        working-directory: android
-        env:
-          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          chmod +x ./gradlew
-          ./gradlew :app:assembleRelease -PrequireSigning=true -PappVersionName="$GITHUB_REF_NAME"
-
-      # 确认产物已签名，且证书不是 debug 证书。
-      - name: Verify the APK certificate is not the debug certificate
-        working-directory: android
-        run: |
-          set -euo pipefail
-          APK=$(ls app/build/outputs/apk/release/*.apk | grep -v unsigned | head -1)
-          test -n "$APK"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | tee /tmp/certs.txt
-          if grep -q "CN=Android Debug" /tmp/certs.txt; then
-            echo "::error::release APK is signed with the DEBUG certificate"
-            exit 1
-          fi
-
-      - name: Name the APK
-        working-directory: android
-        run: |
-          set -euo pipefail
-          APK=$(ls app/build/outputs/apk/release/*.apk | grep -v unsigned | head -1)
-          cp "$APK" "simplify2md-${GITHUB_REF_NAME}.apk"
-
-      - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-dist
-          path: android/simplify2md-${{ github.ref_name }}.apk
-
-  publish:
-    name: Publish the release (sole creator)
-    runs-on: ubuntu-latest
-    needs: [build-windows, build-android]
-    steps:
-      - uses: actions/checkout@v4
-
-      # 显式声明下载路径：两件 Windows 产物 + release-notes.md 平铺到 dist/
-      - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-dist
-          path: dist
-
-      - name: Download Android artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: android-dist
-          path: dist
-
-      - name: Show downloaded files
-        run: find dist -type f | sort
-
-      # --latest 仅用于正式版 tag；预发布必须 --prerelease（不得标记为 Latest）
-      - name: Compute LATEST_FLAG
-        id: flag
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "value=--latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=--prerelease" >> "$GITHUB_OUTPUT"
-          fi
-
-      # 幂等发布：rc 迭代会强移标签重跑，上一轮留下的 Release 对象会让 create
-      # 报 "already exists"（v0.3.0-rc1 第 4 轮即因此失败）。只删 Release 对象——
-      # 绝不带 --cleanup-tag，否则会把刚移动过的新标签一并删掉。
-      - name: Delete a stale release object (idempotent re-publish)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release delete "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --yes
-          fi
-
-      - name: Create the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" \
-            --verify-tag \
-            --title "simplify2md $GITHUB_REF_NAME" \
-            --notes-file dist/release-notes.md \
-            "${{ steps.flag.outputs.value }}" \
-            dist/simplify2md.exe \
-            dist/simplify2md-amd64-installer.exe \
-            "dist/simplify2md-${GITHUB_REF_NAME}.apk"
-```
+在仓库根目录运行 `bash .github/scripts/test-publish.sh`。该测试用模拟命令覆盖四种标记、已有版本及查询失败，不访问 GitHub。
 
 ### 验收
 

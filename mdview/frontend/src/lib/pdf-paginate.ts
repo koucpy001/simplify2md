@@ -320,6 +320,7 @@ class PageBuilder {
     }
     const makeFragment = (): { table: HTMLTableElement; tbody: HTMLElement } => {
       const clone = table.cloneNode(false) as HTMLTableElement
+      if (idx === 0 && table.caption) clone.appendChild(table.caption.cloneNode(true))
       const colgroup = table.querySelector(':scope > colgroup')
       if (colgroup) clone.appendChild(colgroup.cloneNode(true))
       if (headerRows.length) {
@@ -339,12 +340,16 @@ class PageBuilder {
       while (idx < rows.length) {
         const row = rows[idx].cloneNode(true) as HTMLTableRowElement
         frag.tbody.appendChild(row)
+        // Reserve the footer together with the final row, including on retry.
+        const footer = idx === rows.length - 1 ? table.tFoot?.cloneNode(true) : null
+        if (footer) frag.table.appendChild(footer)
         if (this.fits()) {
           idx++
           placed++
           continue
         }
         frag.tbody.removeChild(row)
+        if (placed && footer) frag.table.removeChild(footer)
         if (placed === 0) {
           // Keep rows intact. Final validation rejects a row that still overflows.
           frag.tbody.appendChild(row)

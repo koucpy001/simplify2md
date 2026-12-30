@@ -38,11 +38,15 @@ beforeEach(async t => {
         if (method === 'OpenFile' && window.cancelOpen) return window.__bridgeReject(id, 'cancelled')
         if (method === 'SaveFile') {
           if (window.failSave) return window.__bridgeReject(id, window.failSaveMessage || '磁盘空间不足')
-          window.saved = JSON.parse(args)
+          window.saved = JSON.parse(args).slice(0, 4)
+          const [path, content] = window.saved
+          const receipt = { exists: true, sha256: 'hash:' + content, size: content.length }
+          window.fileStates ??= {}
+          window.fileStates[path] = { ...receipt }
           window.opLog = window.opLog || []
           window.opLog.push('save:' + window.saved[0])
           if (typeof window.afterSave === 'function') window.afterSave(window.saved)
-          return window.__bridgeResolve(id, 'null')
+          return window.__bridgeResolve(id, JSON.stringify(receipt.sha256))
         }
         if (method === 'GetFileState') {
           const path = JSON.parse(args)[0]
@@ -54,7 +58,8 @@ beforeEach(async t => {
           if (Object.prototype.hasOwnProperty.call(states, path)) {
             return window.__bridgeResolve(id, JSON.stringify(states[path]))
           }
-          return window.__bridgeResolve(id, 'null')
+          const exists = path === window.file?.path
+          return window.__bridgeResolve(id, JSON.stringify({ exists, sha256: exists ? 'initial' : '', size: 0 }))
         }
         if (method === 'CreateBackup') {
           const path = JSON.parse(args)[0]
@@ -91,6 +96,11 @@ beforeEach(async t => {
           return window.__bridgeResolve(id, JSON.stringify({ id: rid, createdAt, content, encoding, newline }))
         }
         if (method === 'ClearRecents') window.recent = []
+        if (method === 'SaveDraft' && window.delayDraft) {
+          window.delayDraft = false
+          window.finishDraft = () => window.__bridge.__bridgeCall(id, method, args)
+          return
+        }
         if (method === 'SaveDraft') {
           const [key, content] = JSON.parse(args)
           window.drafts = { ...(window.drafts || {}), [key]: content }
@@ -186,7 +196,7 @@ beforeEach(async t => {
             : window.previous
           return window.__bridgeResolve(id, JSON.stringify(file ?? null))
         }
-        const replies = { GetRecents: window.recent || [], ListDrafts: [], GetStartupFile: '', OpenFile: window.file,
+        const replies = { GetRecents: window.recent || [], ListDrafts: [], GetStartupFile: '', OpenFile: window.file && { sha256: 'initial', ...window.file },
           PickSavePath: window.savePath, CheckForUpdate: {} }
         window.__bridgeResolve(id, JSON.stringify(replies[method] ?? null))
       },
@@ -198,6 +208,22 @@ beforeEach(async t => {
 
 const click = name => page.getByRole('button', { name, exact: true }).click()
 const editor = () => page.locator('.cm-content')
+async function cancelPinch(selector) {
+  const target = page.locator(selector)
+  const transform = await target.evaluate(el => el.style.transform)
+  await target.evaluate(el => {
+    const fire = (type, id, x) => el.dispatchEvent(new PointerEvent(type, {
+      pointerId: id, pointerType: 'touch', clientX: x, clientY: 300, bubbles: true,
+    }))
+    fire('pointerdown', 1, 135)
+    fire('pointerdown', 2, 185)
+    fire('pointermove', 2, 285)
+    fire('pointercancel', 2, 285)
+    fire('pointerup', 1, 135)
+  })
+  assert.equal(await target.evaluate(el => el.style.transform), transform)
+}
+
 const sha1 = value => createHash('sha1').update(value).digest('hex')
 
 async function openTracked(name, content, opts = {}) {
@@ -1500,6 +1526,7 @@ test('v0.4.0 P1 formula touch pinch/double-tap, drag pan, buttons reachable and 
   const box = await stage.boundingBox()
   const cx = box.x + box.width / 2
   const cy = box.y + box.height / 2
+  await cancelPinch('.math-viewer-content')
   // Pinch out with two synthetic touch pointers zooms in.
   const before = parseInt(await page.locator('.math-viewer-pct').innerText(), 10)
   await page.evaluate(() => {
@@ -1723,16 +1750,19 @@ test('v0.4.0 P1 image gallery touch swipe switches only at fit zoom, pinch and z
     const img = document.querySelector('.img-lightbox-img')
     return img && img.complete && img.naturalWidth === 1600
   })
-  const swipe = (fromX, toX, y = 300) => page.evaluate(({ fromX, toX, y }) => {
+  const swipe = (fromX, toX, end = 'pointerup') => page.evaluate(({ fromX, toX, end }) => {
     const img = document.querySelector('.img-lightbox-img')
     const fire = (type, x) => img.dispatchEvent(new PointerEvent(type, {
-      pointerId: 11, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true, isPrimary: true,
+      pointerId: 11, pointerType: 'touch', clientX: x, clientY: 300, bubbles: true, cancelable: true, isPrimary: true,
     }))
     fire('pointerdown', fromX)
     fire('pointermove', (fromX + toX) / 2)
     fire('pointermove', toX)
-    fire('pointerup', toX)
-  }, { fromX, toX, y })
+    fire(end, toX)
+  }, { fromX, toX, end })
+  await cancelPinch('.img-lightbox-img')
+  await swipe(310, 90, 'pointercancel')
+  assert.match(await page.locator('.img-lightbox-info').innerText(), /1 \/ 3/)
   await swipe(310, 90)
   await page.waitForFunction(() => document.querySelector('.img-lightbox-info')?.textContent.includes('2 / 3'))
   await page.waitForFunction(() => {
@@ -2786,17 +2816,23 @@ test('P2 ZIP uses unsaved source and current imageRoot, rejects missing and trav
   assert.ok(await page.evaluate(() => !window.zipArgs))
   await page.evaluate(() => { window.imageResults = { 'missing.png': { error: 'image-missing' } } })
   await pack('![img](missing.png)')
+  await page.locator('.status').filter({hasText:'missing.png'}).waitFor()
+  await page.evaluate(() => { window.imageResults = { 'large.png': { error: 'image-too-large' } } })
+  await pack('![img](large.png)')
+  await page.locator('.status').filter({hasText:'large.png'}).waitFor()
+  assert.match(await editor().innerText(), /large\.png/)
+  assert.equal(await page.locator('.dirty-dot').count(),1)
   await page.locator('.status').filter({hasText:'图片未能打包'}).waitFor()
   assert.ok(await page.evaluate(() => !window.zipArgs))
-  await page.evaluate(b64 => { window.imageResults = { 'a.png': { mime: 'image/png', b64 } } }, PNG_1PX)
-  const text = '---\nimageRoot: 新目录\n---\n![A](a.png) ![B](a.png)'
+  await page.evaluate(b64 => { window.imageResults = { 'a.png?v=1#x': { mime: 'image/png', b64 } } }, PNG_1PX)
+  const text = '---\nimageRoot: 新%20目录\n---\n![A](a.png?v=1#x) ![B](a.png?v=1#x)'
   await pack(text)
   await page.waitForFunction(() => !!window.zipArgs)
   const args = await page.evaluate(() => window.zipArgs)
   const {unzipSync, strFromU8} = await import('fflate')
   const files = unzipSync(Buffer.from(args[1],'base64'))
   assert.equal(strFromU8(files['打包.md']),text)
-  assert.equal(Buffer.from(files['新目录/a.png']).toString('base64'),PNG_1PX)
+  assert.equal(Buffer.from(files['新 目录/a.png']).toString('base64'),PNG_1PX)
   assert.equal(Object.keys(files).length,2)
   assert.equal(await page.locator('.dirty-dot').count(),1)
 })
@@ -2843,3 +2879,250 @@ test('Android picker resume preserves an unchanged document and detects real cha
   await page.getByText('文件已在磁盘上被修改').waitFor()
   assert.match(await editor().innerText(), /修改/)
 })
+
+for (const readError of [false, true]) {
+  test('v0.4.1 external change after write, read failure=' + readError, async () => {
+    const path = await openTracked('A.md', 'old')
+    await page.keyboard.insertText('x')
+    await page.evaluate(({ p, fail }) => {
+      window.afterSave = () => {
+        window.fileStates[p].sha256 = 'external'
+        if (fail) window.fileStateErrors = { [p]: 'temporary error' }
+      }
+    }, { p: path, fail: readError })
+    await click('保存')
+    await page.locator('.dirty-dot').waitFor({ state: 'hidden' })
+    await page.evaluate(() => { window.fileStateErrors = {}; window.afterSave = null })
+    await editor().focus()
+    await page.keyboard.insertText('y')
+    await click('保存')
+    await page.locator('.conflict-modal').waitFor({ timeout: 2000 })
+    await click('取消')
+    assert.equal(await page.evaluate(p => window.fileStates[p].sha256, path), 'external')
+    assert.match(await editor().innerText(), /y/)
+  })
+}
+
+test('v0.4.1 unreadable save-as destination blocks writes', async () => {
+  await openTracked('a.md', 'initial')
+  await page.keyboard.insertText('x')
+  await page.evaluate(() => {
+    window.savePath = 'content://test/exists.md'
+    window.fileStateErrors = { [window.savePath]: 'permission denied' }
+  })
+  await page.keyboard.press('Control+Shift+s')
+  await page.waitForFunction(() => window.saved || document.querySelector('.save-error'))
+  assert.equal(await page.evaluate(() => window.saved), undefined)
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+})
+
+async function delayFirstWrite() {
+  await page.evaluate(() => {
+    const bridge = window.__bridge
+    const call = bridge.__bridgeCall.bind(bridge)
+    bridge.__bridgeCall = (id, method, args) => {
+      if (method !== 'SaveFile') return call(id, method, args)
+      bridge.__bridgeCall = call
+      window.releaseSave = () => call(id, method, args)
+    }
+  })
+  await page.keyboard.press('Control+s')
+  await page.waitForFunction(() => !!window.releaseSave)
+}
+
+test('v0.4.1 a delayed save retains newer edits and advances the baseline', async () => {
+  await openTracked('A.md', 'v1')
+  await page.keyboard.insertText('x')
+  await delayFirstWrite()
+  await page.keyboard.insertText('y')
+  await page.evaluate(() => window.releaseSave())
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+  await click('保存')
+  await page.waitForFunction(() => window.saved[1].includes('y') || document.querySelector('.conflict-modal'))
+  assert.equal(await page.locator('.conflict-modal').count(), 0)
+  assert.equal(await page.evaluate(() => window.saved[1]), 'xyv1')
+})
+
+test('v0.4.1 PDF retains caption, ordered rows and footer across pages', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const rows = Array.from({ length: 115 }, (_, i) => 'ROW' + i)
+  const table = '<table><caption>CAPTEST</caption><thead><tr><th>Title</th></tr></thead><tbody>' +
+    rows.map(row => '<tr><td>' + row + '</td></tr>').join('') +
+    '</tbody><tfoot><tr><td>SUMTEST</td></tr></tfoot></table>'
+  await openTracked('T.md', table)
+  await click('更多')
+  await click('导出 PDF')
+  const sheets = page.locator('.pdf-preview-sheet')
+  await page.waitForFunction(() => /^共 \d+ 页/.test(document.querySelector('.pdf-page-count')?.textContent || ''))
+  assert.ok(await sheets.count() > 1)
+  assert.deepEqual(await sheets.locator('tbody tr').allTextContents(), rows)
+  assert.deepEqual(await sheets.locator('caption, tfoot').allTextContents(), ['CAPTEST', 'SUMTEST'])
+  assert.equal(await sheets.first().locator('caption').count(), 1)
+  assert.equal(await sheets.last().locator('tfoot').count(), 1)
+})
+
+test('v0.4.1 reconfirm a second external change and guard save-as to the original', async () => {
+  const path = await openTracked('file.md', 'old')
+  await page.keyboard.insertText('x')
+  await page.evaluate(p => {
+    window.savePath = p
+    window.fileStates[p].sha256 = 'version-2'
+  }, path)
+  await page.keyboard.press('Control+Shift+s')
+  const modal = page.locator('.conflict-modal')
+  await modal.waitFor()
+  await page.evaluate(p => { window.fileStates[p].sha256 = 'version-3' }, path)
+  await click('确认覆盖')
+  await modal.filter({ hasText: '再次发生变化' }).waitFor()
+  assert.equal(await page.evaluate(() => window.saved), undefined)
+  await click('确认覆盖')
+  await page.locator('.dirty-dot').waitFor({ state: 'hidden' })
+  assert.deepEqual(await page.evaluate(() => window.opLog), ['backup:' + path, 'save:' + path])
+})
+
+test('v0.4.1 UTF-8 remedy keeps original encoding on cancel and backs up existing destination', async () => {
+  await openTracked('legacy.md', 'old', { encoding: 'iso-8859-1' })
+  await page.keyboard.insertText('中')
+  await page.evaluate(() => {
+    window.failSave = true
+    window.failSaveMessage = 'encoding-unmappable'
+    window.savePath = ''
+  })
+  await click('保存')
+  await click('另存为 UTF-8')
+  assert.equal(await page.locator('.enc').innerText(), 'ISO-8859-1')
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+  await click('保存')
+  await page.evaluate(() => {
+    window.failSave = false
+    window.savePath = 'content://test/out.md'
+    window.fileStates[window.savePath] = { exists: true, sha256: 'dest', size: 4 }
+    window.opLog = []
+  })
+  await click('另存为 UTF-8')
+  await page.locator('.dirty-dot').waitFor({ state: 'hidden' })
+  assert.deepEqual(await page.evaluate(() => window.opLog), ['backup:content://test/out.md', 'save:content://test/out.md'])
+  assert.deepEqual(await page.evaluate(() => window.saved), ['content://test/out.md', '中old', 'utf-8', 'lf'])
+})
+
+test('v0.4.1 completing a save after a switch cannot clear the next document', async () => {
+  await openTracked('A.md', 'v1')
+  await page.keyboard.insertText('x')
+  await delayFirstWrite()
+  await page.evaluate(() => {
+    window.file = { path: 'content://test/B.md', name: 'B.md', content: 'second', sha256: 'initial' }
+  })
+  await page.keyboard.press('Control+o')
+  await click('继续打开')
+  await page.locator('.path').filter({ hasText: 'B.md' }).waitFor()
+  await editor().focus()
+  await page.keyboard.press('Control+Home')
+  await page.keyboard.insertText('y')
+  await page.evaluate(() => window.releaseSave())
+  await page.waitForFunction(() => window.saved)
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+  await click('保存')
+  await page.locator('.dirty-dot').waitFor({ state: 'hidden' })
+  assert.deepEqual(await page.evaluate(() => window.saved.slice(0, 2)), ['content://test/B.md', 'ysecond'])
+})
+
+test('v0.4.1 failed UTF-8 destination backup preserves encoding and edits', async () => {
+  await openTracked('legacy.md', 'old', { encoding: 'iso-8859-1' })
+  await page.keyboard.insertText('中')
+  await page.evaluate(() => {
+    window.failSave = true
+    window.failSaveMessage = 'encoding-unmappable'
+  })
+  await click('保存')
+  await page.evaluate(() => {
+    window.failSave = false
+    window.failBackup = true
+    window.savePath = 'content://test/out.md'
+    window.fileStates[window.savePath] = { exists: true, sha256: 'dest', size: 4 }
+  })
+  await click('另存为 UTF-8')
+  await page.locator('.save-error').filter({ hasText: '自动备份失败' }).waitFor()
+  assert.equal(await page.evaluate(() => window.saved), undefined)
+  assert.equal(await page.locator('.enc').innerText(), 'ISO-8859-1')
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+  assert.match(await editor().innerText(), /中/)
+})
+
+test('round2 IME commit without a final change updates dirty state, draft and saved bytes', async () => {
+  await openTracked('IME.md', 'alpha')
+  await page.keyboard.press('Control+End')
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('Input.imeSetComposition', { text: 'shuru', selectionStart: 5, selectionEnd: 5 })
+  await page.waitForFunction(() => document.querySelector('.cm-content').innerText.includes('shuru'))
+  await page.waitForTimeout(120)
+  await cdp.send('Input.imeSetComposition', { text: '输入', selectionStart: 2, selectionEnd: 2 })
+  await page.waitForFunction(() => document.querySelector('.cm-content').innerText.includes('输入'))
+  await cdp.send('Input.insertText', { text: '输入' })
+  await editor().blur()
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+  await page.waitForFunction(() => Object.values(window.drafts || {}).includes('alpha输入'))
+  await click('保存')
+  await page.locator('.dirty-dot').waitFor({ state: 'hidden' })
+  assert.equal(await page.evaluate(() => window.saved[1]), 'alpha输入')
+})
+
+test('round2 editing with search open keeps the cursor and matches up to date', async () => {
+  await openTracked('search.md', 'foo foo')
+  await page.keyboard.press('Control+f')
+  await page.getByLabel('查找内容').fill('foo')
+  await editor().focus()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.insertText('x')
+  await page.keyboard.insertText('y')
+  assert.equal(await editor().innerText(), 'foo fooxy')
+})
+
+for (const action of ['background', 'save']) {
+  test('round2 delayed draft handles ' + action + ' while writing', async () => {
+    const key = sha1(await openTracked('draft.md', 'a'))
+    await page.evaluate(() => { window.delayDraft = true })
+    await page.keyboard.press('Control+End')
+    await page.keyboard.insertText('b')
+    await page.waitForFunction(() => !!window.finishDraft)
+    await page.keyboard.insertText('c')
+    if (action === 'save') {
+      await click('保存')
+      await page.locator('.dirty-dot').waitFor({ state: 'hidden' })
+      await page.waitForFunction(() => window.clearDraftCalls === 1)
+    } else {
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+    }
+    await page.evaluate(() => window.finishDraft())
+    if (action === 'save') {
+      await page.waitForFunction(() => window.clearDraftCalls === 2)
+      assert.equal(await page.evaluate(k => window.drafts[k], key), undefined)
+    } else {
+      await page.waitForFunction(k => window.drafts?.[k] === 'abc', key)
+    }
+  })
+}
+
+for (const label of ['导出 HTML', '导出 PDF', '打包 ZIP']) {
+  test('P2 export retry after loading fails for ' + label, async () => {
+    await openTracked('retry.md', 'original')
+    await editor().focus()
+    await page.keyboard.insertText('unsaved')
+    await page.route('**/export-tools.ts*', route => route.abort(), { times: 1 })
+    const start = async () => { await click('更多'); await click(label) }
+    await start()
+    await page.locator('.status').filter({ hasText: '加载失败' }).waitFor()
+    assert.equal(await page.locator('.pdf-dialog').count(), 0)
+    await start()
+    if (label === '导出 PDF') {
+      await page.locator('.pdf-dialog').waitFor()
+      await page.locator('.pdf-dialog .pdf-btn').filter({ hasText: '取消' }).click()
+    } else {
+      await page.locator('.status').filter({ hasText: '已导出' }).waitFor()
+    }
+    assert.match(await editor().innerText(), /unsaved/)
+    assert.equal(await page.locator('.dirty-dot').count(), 1)
+  })
+}

@@ -14,6 +14,7 @@ class SaveException(
 enum class SaveFailure(val token: String) {
     /** The target could not be read before writing, so no backup could be made. */
     TARGET_UNREADABLE("target-unreadable"),
+    TARGET_CHANGED("save-target-changed"),
 
     /** The shadow copy could not be written; the target was never touched. */
     BACKUP_FAILED("backup-failed"),
@@ -69,7 +70,7 @@ class SaveStore(
     private val writer: DocumentWriter,
 ) {
 
-    fun save(uri: String, encoded: ByteArray): SaveReceipt {
+    fun save(uri: String, encoded: ByteArray, expected: String? = null): SaveReceipt {
         val expectedLen = encoded.size.toLong()
         val expectedSha = Sha256.hex(encoded)
 
@@ -79,6 +80,9 @@ class SaveStore(
             reader.read(uri)
         } catch (e: Exception) {
             throw SaveException(SaveFailure.TARGET_UNREADABLE, "cannot read target before backup", e)
+        }
+        if (expected != null && (current?.let { Sha256.hex(it) } ?: "") != expected) {
+            throw SaveException(SaveFailure.TARGET_CHANGED, "destination changed before write")
         }
         val backupBytes = current ?: ByteArray(0)
         val backupName = BackupPaths.backupName(uri)

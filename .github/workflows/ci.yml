@@ -14,14 +14,19 @@ jobs:
       run:
         working-directory: mdview
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-go@v5
+      - name: Test release flags and rerun safety with mocked gh
+        shell: bash
+        working-directory: .
+        run: bash .github/scripts/test-publish.sh
+
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25'
           cache-dependency-path: mdview/go.sum
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
@@ -51,4 +56,4 @@ jobs:
 
       - name: Editor, mobile layout and packaged paper regressions (Edge)
         working-directory: mdview/frontend
-        run: node --test test-editor-ui.mjs test-built-paper.mjs
+        run: node --test --test-concurrency=1 test-editor-ui.mjs test-built-paper.mjs

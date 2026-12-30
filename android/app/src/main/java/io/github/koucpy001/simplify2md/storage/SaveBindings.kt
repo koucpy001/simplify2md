@@ -22,9 +22,7 @@ class SaveBindings(
     private val store: SaveStore,
     /**
      * Opens the self-write window (plan todo 19) before the write starts,
-     * mirroring the Go watcher's `lastSelfWriteNs` mark at the top of
-     * `SaveFile` (`mdview/app.go:226`). A resume during or just after our own
-     * save is therefore never mistaken for an external change. Defaults to a
+     * so an immediate resume does not report our own save as an external change. Defaults to a
      * no-op so the save semantics are unchanged when recents are not wired.
      */
     private val onSelfWrite: () -> Unit = {},
@@ -41,7 +39,7 @@ class SaveBindings(
     private val canWrite: (path: String) -> Boolean = { true },
 ) {
 
-    suspend fun saveFile(path: String, content: String, encoding: String, newline: String) {
+    suspend fun saveFile(path: String, content: String, encoding: String, newline: String, expected: String? = null): String {
         if (path.isBlank()) throw BridgeException("empty path")
         if (!canWrite(path)) throw BridgeException(WRITE_NOT_PERMITTED)
         onSelfWrite()
@@ -51,7 +49,7 @@ class SaveBindings(
             // Preserve the stable token so the frontend can offer the remedy.
             throw BridgeException(e.token, e.message ?: e.token)
         }
-        store.save(path, encoded)
+        return store.save(path, encoded, expected).sha256
     }
 
     fun registerOn(bridge: Bridge) {
@@ -61,8 +59,8 @@ class SaveBindings(
                 content = args.optString(1, ""),
                 encoding = args.optString(2, ""),
                 newline = args.optString(3, ""),
+                expected = args.getString(4),
             )
-            null
         }
     }
 

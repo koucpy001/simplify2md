@@ -63,6 +63,13 @@ func TestResolveImagePathWithImageRoot(t *testing.T) {
 }
 
 // Absolute src passes through untouched.
+func TestImageRootAndURL(t *testing.T) {
+	got := resolveImagePath("a+b%23c.png?v=2#x", filepath.Join("dir", "a.md"), "my%20pics")
+	if got != filepath.Join("dir", "my pics", "a+b#c.png") {
+		t.Fatal(got)
+	}
+}
+
 func TestResolveImagePathAbsolute(t *testing.T) {
 	got := resolveImagePath(`D:\pics\pic.png`, "", "")
 	want := `D:\pics\pic.png`
@@ -234,7 +241,8 @@ func TestSaveFileAtomic(t *testing.T) {
 	a := NewApp()
 	path := filepath.Join(t.TempDir(), "note.md")
 	a.allowWrite(path)
-	if err := a.SaveFile(path, "# hi\n", "utf-8", "lf"); err != nil {
+	receipt, err := a.SaveFile(path, "# hi\n", "utf-8", "lf", "")
+	if err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(path)
@@ -248,7 +256,14 @@ func TestSaveFileAtomic(t *testing.T) {
 		}
 	}
 	// Overwrite must also work (rename replaces the existing file).
-	if err := a.SaveFile(path, "# bye\n", "utf-8", "lf"); err != nil {
+	state, err := a.GetFileState(path)
+	if err != nil || receipt != state.Sha256 || receipt == "" {
+		t.Fatalf("invalid save receipt %q, state=%v, err=%v", receipt, state, err)
+	}
+	if _, err := a.SaveFile(path, "stale", "utf-8", "lf", "stale"); err == nil {
+		t.Fatal("stale destination accepted")
+	}
+	if _, err := a.SaveFile(path, "# bye\n", "utf-8", "lf", receipt); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "# bye\n" {

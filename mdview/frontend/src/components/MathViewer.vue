@@ -95,7 +95,9 @@ function onDblClick(e: MouseEvent) {
   state.value = toggleMathZoom(state.value, { x: e.clientX, y: e.clientY }, scaledBase.value, view.value)
 }
 
+let tapCandidate = false
 function onPointerDown(e: PointerEvent) {
+  tapCandidate = pointers.size === 0
   if (isError.value) return
   if (e.pointerType === 'mouse' && e.button !== 0) return
   try {
@@ -133,6 +135,7 @@ function onPointerMove(e: PointerEvent) {
       view.value,
     )
   } else if (pointers.size === 1 && drag) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 10) tapCandidate = false
     state.value = panMathBy(
       drag.state,
       e.clientX - drag.x,
@@ -144,9 +147,18 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function onPointerUp(e: PointerEvent) {
-  pointers.delete(e.pointerId)
+  if (!pointers.delete(e.pointerId)) return
+  if (e.type === 'pointercancel') {
+    state.value = pinch?.state ?? drag?.state ?? state.value
+    pointers.clear()
+    drag = null
+    pinch = null
+    lastTap = { t: 0, x: 0, y: 0 }
+    return
+  }
   if (pointers.size === 0) {
-    if (e.pointerType !== 'mouse') {
+    if (!tapCandidate) lastTap.t = 0
+    if (tapCandidate && e.pointerType !== 'mouse') {
       const now = Date.now()
       if (
         now - lastTap.t < 320 &&

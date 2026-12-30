@@ -46,9 +46,6 @@ type App struct {
 	watcher   *fsnotify.Watcher
 	watchDone chan struct{}
 	watchMu   sync.Mutex
-	// lastSelfWriteNs marks a self-write window (Unix nanos) so the file
-	// watcher ignores our own saves. atomic.Int64 keeps access race-free.
-	lastSelfWriteNs atomic.Int64
 	// allowedWrites is the set of paths the user has explicitly opened or
 	// chosen via a save dialog. SaveFile only writes to these, so a malicious
 	// or buggy frontend payload cannot redirect a save to an arbitrary path.
@@ -246,13 +243,14 @@ func (a *App) ReadFileAt(path string) (OpenResult, error) {
 	nl := detectNewline(b)
 	a.recordRecent(path)
 	a.allowWrite(path)
-	a.startWatching(path)
+	digest := sha256Hex(b)
+	a.startWatching(path, digest, a.notifyFileChanged)
 	return OpenResult{
 		Path:     path,
 		Content:  decodeBytes(b, enc),
 		Encoding: enc,
 		Newline:  nl,
-		Sha256:   sha256Hex(b),
+		Sha256:   digest,
 	}, nil
 }
 
@@ -279,26 +277,33 @@ func (a *App) canWrite(path string) bool {
 // SaveFile writes content back to path in the file's original encoding and
 // newline style, so GBK/Big5/CRLF files round-trip without corruption. The
 // write is atomic (temp file + rename) and records the path as most recent.
-func (a *App) SaveFile(path, content, encoding, newline string) error {
+func (a *App) SaveFile(path, content, encoding, newline, expected string) (string, error) {
 	if path == "" {
-		return errors.New("no path")
+		return "", errors.New("no path")
 	}
 	if !a.canWrite(path) {
-		return errors.New("path not permitted")
+		return "", errors.New("path not permitted")
 	}
-	// Own writes are ignored by the file watcher (self-write window).
-	a.lastSelfWriteNs.Store(time.Now().Add(500 * time.Millisecond).UnixNano())
 	b, err := encodeContent(applyNewline(content, newline), encoding)
 	if err != nil {
-		return err
+		return "", err
+	}
+	// Compare the destination again after the dialog and history backup.
+	state, err := a.GetFileState(path)
+	if err != nil {
+		return "", err
+	}
+	if state.Sha256 != expected {
+		return "", errors.New("save-target-changed")
 	}
 	if err := writeFileAtomic(path, b); err != nil {
-		return err
+		return "", err
 	}
 	a.recordRecent(path)
 	a.allowWrite(path)
-	a.startWatching(path)
-	return nil
+	digest := sha256Hex(b)
+	a.startWatching(path, digest, a.notifyFileChanged)
+	return digest, nil
 }
 
 // PickSavePath shows a native save dialog and returns the chosen path ("" when
@@ -561,10 +566,16 @@ func writeFileAtomic(path string, b []byte) error {
 
 // ---- external file change detection ----
 
+func (a *App) notifyFileChanged() {
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "mdview:file-changed")
+	}
+}
+
 // startWatching watches the file's directory and notifies the frontend when
 // the file itself is modified by something other than this app. Watching the
 // directory (not the file) survives editors that replace files on save.
-func (a *App) startWatching(path string) {
+func (a *App) startWatching(path, digest string, notify func()) {
 	a.watchMu.Lock()
 	a.stopWatchingLocked()
 	w, err := fsnotify.NewWatcher()
@@ -584,6 +595,10 @@ func (a *App) startWatching(path string) {
 	a.watchMu.Unlock()
 	go func() {
 		defer w.Close()
+		// Also check the gap between reading the bytes and registering the watcher.
+		const settle = 60 * time.Millisecond
+		timer := time.NewTimer(settle)
+		defer timer.Stop()
 		for {
 			select {
 			case <-done:
@@ -592,16 +607,24 @@ func (a *App) startWatching(path string) {
 				if !ok {
 					return
 				}
-				if filepath.Clean(ev.Name) != cleanPath {
+				if !strings.EqualFold(filepath.Clean(ev.Name), cleanPath) {
 					continue
 				}
-				if !ev.Has(fsnotify.Write) && !ev.Has(fsnotify.Create) {
+				if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
+					timer.Reset(settle)
+				}
+			case <-timer.C:
+				state, err := a.GetFileState(cleanPath)
+				if err == nil && state.Sha256 == digest {
 					continue
 				}
-				if time.Now().UnixNano() < a.lastSelfWriteNs.Load() {
-					continue
+				select {
+				case <-done:
+					return
+				default:
+					digest = state.Sha256
+					notify()
 				}
-				runtime.EventsEmit(a.ctx, "mdview:file-changed")
 			case _, ok := <-w.Errors:
 				if !ok {
 					return
@@ -815,7 +838,7 @@ func (a *App) RevealImage(src, mdPath, imageRoot string) error {
 // resolveImagePath turns a markdown image src into an absolute filesystem
 // path: absolute srcs pass through; relative srcs resolve against imageRoot
 // (if absolute) or the md file's directory, like Typora/soloMD.
-func resolveImagePath(src, mdPath, imageRoot string) string {
+func decodeImagePath(src string) string {
 	src = strings.ReplaceAll(src, "\\", "/")
 	// Markdown emits URL-escaped names. Decode each name once, preserving
 	// literal '+' and keeping escaped separators out of the path structure.
@@ -830,6 +853,14 @@ func resolveImagePath(src, mdPath, imageRoot string) string {
 		}
 		src = strings.Join(parts, "/")
 	}
+	return src
+}
+
+func resolveImagePath(src, mdPath, imageRoot string) string {
+	src, _, _ = strings.Cut(src, "?")
+	src, _, _ = strings.Cut(src, "#")
+	src = decodeImagePath(src)
+	imageRoot = decodeImagePath(imageRoot)
 	abs := strings.HasPrefix(src, "/") || hasDriveLetter(src)
 	if !abs {
 		base := ""
@@ -1190,10 +1221,7 @@ func (a *App) SaveDraft(key, content string) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, key+".md"), []byte(content), 0644); err != nil {
-		return err
-	}
-	return nil
+	return writeFileAtomic(filepath.Join(dir, key+".md"), []byte(content))
 }
 
 // ListDrafts returns all drafts sorted by modification time, newest first.

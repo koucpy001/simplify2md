@@ -31,9 +31,29 @@ export function detectFileConflict(
 ): FileConflict | null {
   if (!state) return null
   if (!state.exists) return { kind: 'deleted', message: '文件已在外部被删除' }
-  if (!baselineSha) return null
+  if (!baselineSha) return { kind: 'unreadable', message: '缺少原文件摘要，无法确认文件是否已修改' }
   if (state.sha256 !== baselineSha) return { kind: 'modified', message: '文件已在外部被修改' }
   return null
+}
+
+// A null baseline denotes a different Save As destination. An empty digest
+// means the original document's baseline is unknown, or a confirmed deletion.
+export function planSaveTarget(state: FileStateLike | null, baseline: string | null, confirmed?: string) {
+  if (typeof state?.exists !== 'boolean' || (state.exists && !state.sha256)) throw new Error('无法确认目标文件状态')
+  const expected = state.exists ? state.sha256 : ''
+  let conflict: FileConflict | null = null
+  if (baseline !== null && confirmed !== expected) {
+    conflict = confirmed === undefined
+      ? detectFileConflict(baseline, state)
+      : { kind: 'modified', message: '确认期间文件再次发生变化' }
+  }
+  return { expected, conflict }
+}
+
+export function saveCompletion(current: boolean, digest: string, saved: string, latest: string) {
+  if (!current) return 'ignore'
+  if (!digest) throw new Error('无法确认保存结果，请重新核对文件')
+  return saved === latest ? 'clean' : 'dirty'
 }
 
 function textOf(value: unknown): string {
@@ -57,6 +77,7 @@ export function describeReadError(message: unknown): string {
 
 export function describeSaveError(message: unknown): string {
   const raw = textOf(message).trim()
+  if (/save-target-changed/i.test(raw)) return '写入前目标文件已变化，请重新核对后再保存'
   if (/auto-backup-failed/i.test(raw)) {
     const detail = raw.replace(/^.*?auto-backup-failed:?\s*/i, '').trim()
     if (PERMISSION_RE.test(detail)) {

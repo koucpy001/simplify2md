@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, shallowRef } from 'vue'
 import { renderMarkdownDocument, extractImageRoot, extractOutline, type RenderedMarkdown } from './lib/markdown'
 import { resolveRelativeMdLink } from './lib/rel-link'
 import { probeDomEnvironment } from './lib/web-env'
@@ -39,22 +39,30 @@ import {
   type ImageDataLike,
   type OpenResultLike,
   type RecentEntryLike,
-  type FileStateLike,
   type BackupInfoLike,
   type BackupContentLike,
 } from '@bridge'
 import ToolbarIcon from './ToolbarIcon.vue'
 import MathViewer from './components/MathViewer.vue'
 import ImageViewer from './components/ImageViewer.vue'
+import exportToolsUrl from 'virtual:export-tools-url'
 import type { ExportImageFailure } from './lib/export-doc'
-// Export UI and pagination/policy code load on demand so startup and long-doc
-// editing keep the v0.4.0 P1 bundle/profile.
-const PdfExportDialog = defineAsyncComponent(() => import('./components/PdfExportDialog.vue'))
-type ExportDocModule = typeof import('./lib/export-doc')
-let exportDocModule: ExportDocModule | null = null
-async function loadExportDoc(): Promise<ExportDocModule> {
-  if (!exportDocModule) exportDocModule = await import('./lib/export-doc')
-  return exportDocModule
+type ExportTools = typeof import('./lib/export-tools')
+const PdfExportDialog = shallowRef<ExportTools['PdfExportDialog']>()
+let exportTools: ExportTools | undefined
+let exportAttempt = 0
+async function loadExportTools(): Promise<ExportTools> {
+  if (exportTools) return exportTools
+  try {
+    // Chromium caches failed imports. Retry with a fresh URL from the build manifest.
+    exportTools = exportAttempt
+      ? await import(/* @vite-ignore */ exportToolsUrl + '?retry=' + exportAttempt) as ExportTools
+      : await import('./lib/export-tools')
+    return exportTools
+  } catch {
+    exportAttempt++
+    throw new Error('导出模块加载失败，请重试')
+  }
 }
 import { EditorView } from '@codemirror/view'
 import {
@@ -64,13 +72,14 @@ import {
   clearEditorSearchMarks,
 } from './lib/cm-editor'
 import { LruCache } from './lib/lru'
-import { remedyForToken, saveAsUtf8 } from './lib/encoding-token'
+import { remedyForToken } from './lib/encoding-token'
 import { classifyImageFailure, imageStatusHint } from './lib/image-token'
 import { saveAction } from './lib/save-policy'
 import {
   AUTO_BACKUP_STORAGE_KEY,
   BACKUP_RETENTION,
-  detectFileConflict,
+  planSaveTarget,
+  saveCompletion,
   describeReadError,
   describeSaveError,
   draftPreview,
@@ -194,6 +203,7 @@ let loadingFile = false
 let previewStale = false
 // Preserve untouched DOM nodes and their image/copy-button state across edits.
 let previewBlocks: string[] = []
+let groupedParagraphs: NodeListOf<HTMLElement> | null = null
 let pendingPreviewFullReplace = true
 // Background markdown parse (v0.3.1): edits parse off the main thread while
 // the preview debounce runs; stale epochs/versions are discarded before applying.
@@ -215,7 +225,7 @@ const pendingSwitchAction = ref<(() => void) | null>(null)
 const stats = ref({ words: 0, chars: 0 })
 // P0-02/P0-03: save-conflict prompt, content-hash baseline, backup history.
 const conflictVisible = ref(false)
-const conflictInfo = ref<{ kind: FileConflictKind; message: string; path: string } | null>(null)
+const conflictInfo = ref<{ kind: FileConflictKind; message: string; path: string; expected?: string; utf8: boolean } | null>(null)
 const autoBackup = ref(parseAutoBackup(localStorage.getItem(AUTO_BACKUP_STORAGE_KEY)))
 const backupSettingsVisible = ref(false)
 const backupList = ref<BackupInfoLike[]>([])
@@ -225,6 +235,8 @@ const restoringBackupId = ref('')
 // Raw on-disk SHA-256 captured on open / refreshed after save. Empty means
 // unknown (e.g. an older/mock host); deletion is still detectable.
 let baselineSha = ''
+let documentSession = 0
+let retryUtf8 = false
 
 // ---- update check (todo 4) ----
 const updateTipVisible = ref(false)
@@ -300,6 +312,7 @@ function errorMessage(e: unknown): string {
 // ---- offline HTML / PDF export (v0.4.0 P1-05/P1-06) ----
 interface ExportSnapshot {
   source: string
+  newline: string
   path: string
   imageRoot: string
   name: string
@@ -309,6 +322,7 @@ interface ExportSnapshot {
 function captureExportSnapshot(): ExportSnapshot {
   return {
     source: source.value,
+    newline: fileNewline.value,
     path: filePath.value,
     imageRoot: extractImageRoot(source.value) || '',
     name: displayPath.value || currentName.value || '未命名文档',
@@ -318,6 +332,8 @@ function captureExportSnapshot(): ExportSnapshot {
 
 function arrayBufferToBase64(buf: ArrayBuffer | Uint8Array): string {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
+  const native = bytes as Uint8Array & { toBase64?: () => string }
+  if (native.toBase64) return native.toBase64()
   let bin = ''
   const chunk = 0x8000
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -363,8 +379,8 @@ function resolveExportFailures(cont: boolean) {
   resolve(cont)
 }
 
-async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string, Uint8Array>): Promise<{ title: string; root: HTMLElement } | null> {
-  const doc = await loadExportDoc()
+async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string, Uint8Array>) {
+  const doc = await loadExportTools()
   const rendered = renderMarkdownDocument(snap.source)
   const rawHtml = 'html' in rendered ? rendered.html : rendered.blocks.join('')
   const root = document.createElement('div')
@@ -383,16 +399,17 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
     else bySrc.set(src, [img])
   }
 
-  const zip = zipImages ? await import('./lib/document-zip') : null
   const failures: ExportImageFailure[] = []
-  const success = new Map<string, string>()
+  const inline = (src: string, url: string) => {
+    for (const img of bySrc.get(src) || []) img.src = url
+  }
   const fail = (src: string, kind: string, reason: string) => {
     const count = bySrc.get(src)?.length || 1
     failures.push({ src, kind, reason, count })
   }
   for (const src of bySrc.keys()) {
-    if (zip && /^data:image\//i.test(src)) continue // already embedded in Markdown
-    const entry = zip?.zipImagePath(src, snap.imageRoot)
+    if (zipImages && /^data:image\//i.test(src)) continue // already embedded in Markdown
+    const entry = zipImages && doc.zipImagePath(src, snap.imageRoot)
     if (entry && zipImages?.has(entry)) continue
     if (snap.generation !== imageGeneration) {
       status.value = '文档已切换，已取消导出'
@@ -403,7 +420,7 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
         fail(src, 'unsupported', '不支持的图片格式')
         continue
       }
-      if (await verifyDataImage(src)) success.set(src, src)
+      if (await verifyDataImage(src)) inline(src, src)
       else fail(src, 'decode', '图片无法解码')
       continue
     }
@@ -422,6 +439,7 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
         return null
       }
       let dataUrl = ''
+      let mediaBytes: Uint8Array | undefined
       if (res?.b64) {
         const mime = res.mime && /^image\//i.test(res.mime) ? res.mime : 'application/octet-stream'
         dataUrl = `data:${mime};base64,${res.b64}`
@@ -433,6 +451,7 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
         const resp = await fetch(res.url)
         if (!resp.ok) throw new Error(`image-load-failed: status ${resp.status}`)
         const buf = await resp.arrayBuffer()
+        if (zipImages) mediaBytes = new Uint8Array(buf)
         const mime = res.mime && /^image\//i.test(res.mime) ? res.mime : 'image/png'
         dataUrl = `data:${mime};base64,${arrayBufferToBase64(buf)}`
       } else if (res?.url && /^https?:/i.test(res.url)) {
@@ -450,12 +469,16 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
         continue
       }
       if (entry && zipImages) {
+        if (mediaBytes) {
+          zipImages.set(entry, mediaBytes)
+          continue
+        }
         const encoded = dataUrl.split(',', 2)[1]
         const binary = atob(encoded)
         const bytes = new Uint8Array(binary.length)
         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
         zipImages.set(entry, bytes)
-      } else success.set(src, dataUrl)
+      } else inline(src, dataUrl)
     } catch (e: unknown) {
       const info = doc.classifyExportImageFailure(errorMessage(e))
       fail(src, info.kind, info.reason)
@@ -467,9 +490,8 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
   }
   if (zipImages) {
     if (failures.length) throw new Error('图片未能打包：' + failures.map(f => f.src + '（' + f.reason + '）').join('、'))
-    return { title: doc.exportTitleFromName(snap.name), root }
+    return { title: doc.exportTitleFromName(snap.name), root, doc }
   }
-  for (const [src, dataUrl] of success) doc.inlineImageElements(root, src, dataUrl)
   if (failures.length) {
     const cont = await askContinueExport(failures)
     if (!cont) {
@@ -477,16 +499,14 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
       return null
     }
     for (const f of failures) {
-      for (const img of Array.from(root.querySelectorAll<HTMLImageElement>('img'))) {
-        if ((img.getAttribute('src') || '') === f.src) doc.replaceMissingImage(img, f.reason)
-      }
+      for (const img of bySrc.get(f.src) || []) doc.replaceMissingImage(img, f.reason)
     }
   }
   for (const img of Array.from(root.querySelectorAll<HTMLImageElement>('img'))) {
     const src = img.getAttribute('src') || ''
     if (!/^data:image\//i.test(src)) doc.replaceMissingImage(img, '无法嵌入')
   }
-  return { title: doc.exportTitleFromName(snap.name), root }
+  return { title: doc.exportTitleFromName(snap.name), root, doc }
 }
 
 async function startZipExport() {
@@ -498,12 +518,13 @@ async function startZipExport() {
     const images = new Map<string, Uint8Array>()
     const prep = await prepareExportContent(snap, images)
     if (!prep) return
-    const { packDocument } = await import('./lib/document-zip')
     if (snap.generation !== imageGeneration) {
       status.value = '文档已切换，已取消导出'
       return
     }
-    const bytes = packDocument(prep.title + '.md', snap.source, images)
+    const text = snap.newline === 'crlf' ? snap.source.replace(/\r?\n/g, '\r\n') : snap.source
+    const bytes = prep.doc.packDocument(prep.title + '.md', text, images)
+    images.clear() // The archive now owns a copy. Release the inputs before Base64 encoding.
     const name = prep.title + '.zip'
     const dest = await SaveZipExport(name, arrayBufferToBase64(bytes), snap.path)
     status.value = dest ? '已导出 ZIP：' + name : '已取消导出'
@@ -523,7 +544,7 @@ async function startHtmlExport() {
     const prep = await prepareExportContent(snap)
     if (!prep) return
     status.value = '正在生成 HTML…'
-    const doc = await loadExportDoc()
+    const { doc } = prep
     const baseCss = await doc.collectBaseCss()
     if (snap.generation !== imageGeneration) {
       status.value = '文档已切换，已取消导出'
@@ -542,8 +563,7 @@ async function startHtmlExport() {
       ? `已导出 HTML：${/^content:\/\//i.test(dest) ? exportName : baseName(dest)}`
       : '已取消导出 HTML'
   } catch (e: unknown) {
-    const doc = await loadExportDoc()
-    status.value = doc.describeExportError(errorMessage(e), 'html')
+    status.value = exportTools?.describeExportError(errorMessage(e), 'html') ?? errorMessage(e)
   } finally {
     exportBusy.value = false
   }
@@ -557,7 +577,8 @@ async function startPdfExport() {
     const snap = captureExportSnapshot()
     const prep = await prepareExportContent(snap)
     if (!prep) return
-    const doc = await loadExportDoc()
+    const { doc } = prep
+    PdfExportDialog.value = doc.PdfExportDialog
     const baseCss = await doc.collectBaseCss()
     if (snap.generation !== imageGeneration) {
       status.value = '文档已切换，已取消导出'
@@ -574,8 +595,7 @@ async function startPdfExport() {
       sourcePath: snap.path,
     }
   } catch (e: unknown) {
-    const doc = await loadExportDoc()
-    status.value = doc.describeExportError(errorMessage(e), 'pdf')
+    status.value = exportTools?.describeExportError(errorMessage(e), 'pdf') ?? errorMessage(e)
   } finally {
     exportBusy.value = false
   }
@@ -597,8 +617,7 @@ async function savePdfExport(payload: { html: string; defaultName: string }) {
       status.value = '已取消导出 PDF'
     }
   } catch (e: unknown) {
-    const doc = await loadExportDoc()
-    pdfExportError.value = doc.describeExportError(errorMessage(e), 'pdf')
+    pdfExportError.value = exportTools?.describeExportError(errorMessage(e), 'pdf') ?? errorMessage(e)
   } finally {
     pdfExporting.value = false
   }
@@ -732,6 +751,7 @@ let draftIdleTimer: ReturnType<typeof setTimeout> | null = null
 let draftSnapshot: { path: string; content: string } | null = null
 let draftLastWriteAt = 0
 let draftInFlight = false
+let draftFlushPending = false
 let draftSaveFailed = false // one silent failure stops retrying until next dirty cycle
 // Bumped on every abandon (switch/exit/reload/save) so an ALREADY-IN-FLIGHT
 // SaveDraft can detect that its target draft was cleared while it was awaiting
@@ -1276,9 +1296,9 @@ function finishSourceSearch(matches: TextMatch[], error: string, capped: boolean
     return
   }
   if (editorView) setEditorSearchMarks(editorView, matches, matchIndex.value)
-  if (viewMode.value === 'split') applySplitPreviewHighlights()
+  if (viewMode.value === 'split' && !previewStale) applySplitPreviewHighlights()
   else clearPreviewHighlights(previewEl.value)
-  if (matches.length && viewMode.value !== 'preview') gotoMatch(matchIndex.value)
+  if (matches.length && !editorView?.hasFocus && viewMode.value !== 'preview') gotoMatch(matchIndex.value)
 }
 
 async function recomputeSearch(resetIndex = false) {
@@ -1542,7 +1562,8 @@ function scheduleDraftSave() {
     void writeDraftSnapshot()
   }, AUTOSAVE_INTERVAL_MS)
   // Throttle: while editing keeps going, write at most every 30s.
-  if (draftSaveTimer) return
+  // Reserve the first throttled write for committed text, not the IME preedit.
+  if (draftSaveTimer || editorView?.composing) return
   const due = draftLastWriteAt + AUTOSAVE_INTERVAL_MS - Date.now()
   draftSaveTimer = setTimeout(() => {
     draftSaveTimer = null
@@ -1559,7 +1580,11 @@ async function writeDraftSnapshot() {
   const shouldWrite =
     filePath.value === snap.path && dirty.value === true && snap.content === source.value
   if (!shouldWrite) return
-  if (draftInFlight || draftSaveFailed) return
+  if (draftSaveFailed) return
+  if (draftInFlight) {
+    draftFlushPending = true
+    return
+  }
   draftInFlight = true
   // Open the throttle window at write START so keystrokes landing during the
   // async SaveDraft schedule the next write at +30s instead of immediately
@@ -1576,9 +1601,12 @@ async function writeDraftSnapshot() {
     }
   } catch {
     // Silent once; stop retrying this session until the doc goes clean→dirty.
-    draftSaveFailed = true
+    if (myToken === draftAbandonToken) draftSaveFailed = true
   } finally {
     draftInFlight = false
+    // A visibility flush can arrive while the bridge is saving an older snapshot.
+    if (draftFlushPending && draftSnapshot !== snap) void writeDraftSnapshot()
+    draftFlushPending = false
   }
 }
 
@@ -1589,6 +1617,7 @@ function abandonDraftFor(path: string) {
   // Bump FIRST: any in-flight write that started before this abandon will see
   // a token mismatch when it resolves and clean up after itself.
   draftAbandonToken++
+  draftLastWriteAt = 0
   if (draftSaveTimer) {
     clearTimeout(draftSaveTimer)
     draftSaveTimer = null
@@ -1623,6 +1652,7 @@ function resetDocumentImages(root: string | null) {
 }
 
 function loadEditorDocument(text: string) {
+  documentSession++
   resetDocumentImages(extractImageRoot(text))
   closeFind()
   closeMathViewer()
@@ -1734,21 +1764,6 @@ function saveAs() {
   return writeDocument(true)
 }
 
-async function refreshBaseline(path: string) {
-  if (!path) {
-    baselineSha = ''
-    return
-  }
-  try {
-    const state: FileStateLike | null | undefined = await GetFileState(path)
-    baselineSha = state && state.exists ? state.sha256 : ''
-  } catch {
-    // Saved successfully but baseline could not be re-read; drop it so the
-    // next check relies on deletion/read errors instead of a false conflict.
-    baselineSha = ''
-  }
-}
-
 async function createPreOverwriteBackup(path: string) {
   if (!autoBackup.value) return
   try {
@@ -1759,69 +1774,55 @@ async function createPreOverwriteBackup(path: string) {
   }
 }
 
-async function writeDocument(asNew: boolean, opts: { overwrite?: boolean } = {}) {
+async function writeDocument(asNew: boolean, utf8 = false, confirmed?: string) {
   if (saving.value) return
   saving.value = true
+  const session = documentSession
+  const originalPath = filePath.value
+  const current = () => session === documentSession && originalPath === filePath.value
   try {
-    const path = asNew ? await PickSavePath(displayPath.value) : filePath.value
-    if (!path) return
+    const path = asNew ? await PickSavePath(displayPath.value) : originalPath
+    if (!path || !current()) return
     const text = source.value
-    const originalPath = filePath.value
-    const originalEnc = fileEnc.value
-    const originalNewline = fileNewline.value
-
-    if (asNew) {
-      // Save-as writes a destination chosen through the native dialog; it does
-      // not compare against the source document. Snapshot an existing target.
-      let destState: FileStateLike | null = null
-      try {
-        destState = (await GetFileState(path)) ?? null
-      } catch {
-        destState = null
-      }
-      if (destState?.exists) await createPreOverwriteBackup(path)
-    } else if (!opts.overwrite) {
-      let state: FileStateLike | null | undefined
-      let readError: string | null = null
-      try {
-        state = (await GetFileState(path)) ?? undefined
-      } catch (e: unknown) {
-        readError = errorMessage(e)
-      }
-      if (readError !== null) {
-        conflictInfo.value = { kind: 'unreadable', message: describeReadError(readError), path }
-        conflictVisible.value = true
-        return
-      }
-      if (state) {
-        const conflict = detectFileConflict(baselineSha, state)
-        if (conflict) {
-          conflictInfo.value = { kind: conflict.kind, message: conflict.message, path }
-          conflictVisible.value = true
-          return
-        }
-        if (state.exists) await createPreOverwriteBackup(path)
-      }
-    } else {
-      // Explicit overwrite after the conflict prompt: with auto-backup on,
-      // snapshot the current disk bytes (including external edits) first.
-      await createPreOverwriteBackup(path)
+    const encoding = utf8 ? 'utf-8' : fileEnc.value
+    const newline = fileNewline.value
+    let target
+    try {
+      const state = await GetFileState(path)
+      target = planSaveTarget(state, path === originalPath ? baselineSha : null, confirmed)
+    } catch (error) {
+      if (!current() || path !== originalPath) throw error
+      conflictInfo.value = { kind: 'unreadable', message: describeReadError(errorMessage(error)), path, utf8 }
+      conflictVisible.value = true
+      return
     }
-
-    await SaveFile(path, text, originalEnc, originalNewline)
-    // A delayed write must never mark newer edits or another document clean.
-    if (originalPath !== filePath.value || text !== source.value) return
+    if (!current()) return
+    const { expected, conflict } = target
+    if (conflict) {
+      conflictInfo.value = { ...conflict, path, expected, utf8 }
+      conflictVisible.value = true
+      return
+    }
+    if (expected) await createPreOverwriteBackup(path)
+    if (!current()) return
+    const digest = await SaveFile(path, text, encoding, newline, expected)
+    const result = saveCompletion(current(), digest, text, source.value)
+    if (result === 'ignore') return
+    baselineSha = digest
+    fileEnc.value = encoding
     saveError.value = ''
     status.value = ''
-    if (asNew) await finalizeSaveAs(path)
-    else {
+    if (asNew) finalizeSaveAs(path)
+    if (result === 'clean') {
       markClean()
       abandonDraftFor(path)
-      await refreshBaseline(path)
+    } else {
+      scheduleDraftSave()
     }
   } catch (e: unknown) {
-    if (!/cancelled/i.test(String(e))) {
+    if (current() && !/cancelled/i.test(String(e))) {
       retryAs.value = asNew
+      retryUtf8 = utf8
       await handleUnmappableSave(e)
     }
   } finally {
@@ -1829,36 +1830,25 @@ async function writeDocument(asNew: boolean, opts: { overwrite?: boolean } = {})
   }
 }
 
-// Post-save bookkeeping shared by saveAs and the "另存为 UTF-8" remedy.
-async function finalizeSaveAs(p: string) {
-  // The untitled draft (if any) is now superseded by the real file.
+function finalizeSaveAs(p: string) {
   const oldPath = filePath.value
   persistReadingPositionNow()
   if (oldPath !== p) {
+    abandonDraftFor(oldPath)
     readingPositions = moveReadingPosition(readingPositions, positionKey(oldPath), positionKey(p))
     saveReadingPositions()
-  }
-  filePath.value = p
-  if (oldPath !== p) {
+    filePath.value = p
     resetDocumentImages(extractImageRoot(source.value))
     renderDocument()
   }
-  markClean()
-  abandonDraftFor(p)
-  if (oldPath) abandonDraftFor(oldPath)
-  else abandonDraftFor('')
-  saveError.value = ''
-  status.value = ''
-  // A successful save-as rebinds filePath to a new (writable) document: the
-  // read-only flag no longer applies, and the toolbar name must follow the new
-  // file (plan todo 10(g1), review D1/Momus#1). The name is re-read from the
-  // recents entry so it stays the provider DISPLAY_NAME, never the URI tail.
   readonly.value = false
-  await refreshRecents()
-  const entry = recents.value.find((e) => e.id === p)
-  currentName.value = entry?.name || ''
-  await refreshBaseline(p)
-  updateTitle()
+  currentName.value = ''
+  const session = documentSession
+  void refreshRecents().then(() => {
+    if (session !== documentSession || filePath.value !== p) return
+    currentName.value = recents.value.find(e => e.id === p)?.name || ''
+    updateTitle()
+  })
 }
 
 // A SaveFile rejection carrying `encoding-unmappable` means the document is
@@ -1881,15 +1871,17 @@ function cancelConflict() {
 }
 
 function conflictSaveAs() {
+  const utf8 = conflictInfo.value?.utf8
   conflictVisible.value = false
   conflictInfo.value = null
-  void writeDocument(true)
+  void writeDocument(true, utf8)
 }
 
 async function overwriteConflict() {
+  const info = conflictInfo.value
   conflictVisible.value = false
   conflictInfo.value = null
-  await writeDocument(false, { overwrite: true })
+  if (info && info.path === filePath.value) await writeDocument(false, info.utf8, info.expected)
 }
 
 function formatTimestamp(ms: number): string {
@@ -1956,36 +1948,7 @@ async function restoreBackup(info: BackupInfoLike) {
 
 function confirmSaveAsUtf8() {
   saveAsUtf8ConfirmVisible.value = false
-  void runSaveAsUtf8Remedy()
-}
-
-async function runSaveAsUtf8Remedy() {
-  const prevEnc = fileEnc.value
-  saving.value = true
-  const result = await saveAsUtf8(
-    {
-      setFileEnc: (enc) => { fileEnc.value = enc },
-      pickSavePath: (name) => PickSavePath(name),
-      saveFile: (p, c, enc, nl) => SaveFile(p, c, enc, nl),
-    },
-    displayPath.value,
-    source.value,
-    fileNewline.value,
-  ).catch((error: unknown) => {
-    if (!/cancelled/i.test(String(error))) {
-      retryAs.value = true
-      saveError.value = describeSaveError(error)
-    }
-    return { saved: false, path: null }
-  }).finally(() => { saving.value = false })
-  if (result.saved && result.path) {
-    await finalizeSaveAs(result.path)
-  } else {
-    // Picker cancelled: the document is still byte-fidelity, so restore the
-    // original label or a later plain save would write the latin1-mapped
-    // string as UTF-8 and corrupt the file.
-    fileEnc.value = prevEnc
-  }
+  void writeDocument(true, true)
 }
 
 function confirmExit() {
@@ -2376,6 +2339,14 @@ function blockLine(block: string): number {
 // one group into element-sized blocks so block indices match preview children.
 function expandBlockStrings(blocks: string[]): string[] {
   const out: string[] = []
+  // Group only text blocks. Images, tables and formulas need real layout for sizing.
+  if (blocks.length >= 1024 && blocks.every(b => /^<(p|h[1-6])\b/.test(b) && !/<(img|span|input)\b/.test(b))) {
+    for (let i = 0; i < blocks.length; i += 48) {
+      const group = blocks.slice(i, i + 48)
+      out.push('<div class="preview-group" style="--blocks:' + group.length + '">' + group.join('') + '</div>')
+    }
+    return out
+  }
   for (const block of blocks) {
     if (block.includes('class="footnotes-sep"') || block.includes('class="footnotes"')) {
       const tpl = document.createElement('template')
@@ -2427,7 +2398,7 @@ function updatePreviewDom(rendered: RenderedMarkdown, forceFull: boolean) {
   // Most retained blocks are byte-identical. Only normalize line attributes
   // when a block has actually moved after an insertion or deletion.
   const sameBlock = (oi: number, ni: number) =>
-    oldBlocks[oi] === blocks[ni] || blockSignature(oldBlocks[oi]) === blockSignature(blocks[ni])
+    oldBlocks[oi] === blocks[ni] || (!groupedParagraphs && blockSignature(oldBlocks[oi]) === blockSignature(blocks[ni]))
   let prefix = 0
   while (prefix < oldLen && prefix < newLen && sameBlock(prefix, prefix)) prefix++
   let suffix = 0
@@ -2467,6 +2438,10 @@ function commitRenderedPreview(rendered: RenderedMarkdown, previousScroll: numbe
   const root = extractImageRoot(source.value)
   if (root !== imageRoot.value) resetDocumentImages(root)
   updatePreviewDom(rendered, pendingPreviewFullReplace)
+  const preview = previewEl.value
+  groupedParagraphs = preview?.firstElementChild?.classList.contains('preview-group') && 'blocks' in rendered
+    ? preview.querySelectorAll<HTMLElement>(':scope > .preview-group > *')
+    : null
   previewStale = false
   outline.value = extractOutline(source.value)
   if (loadingFile) activeOutlineLine.value = outline.value[0]?.line || 0
@@ -3137,16 +3112,17 @@ function onEditorScroll() {
 // source-line anchor + fraction, so rotation/reflow and later sessions land on
 // the same paragraph instead of a stale pixel offset.
 function captureReadingAnchor(pv: HTMLElement): ReadingAnchor | null {
-  if (!pv.children.length) return null
+  const children = groupedParagraphs ?? pv.children
+  if (!children.length) return null
   const top = pv.getBoundingClientRect().top
   let lo = 0
-  let hi = pv.children.length
+  let hi = children.length
   while (lo + 1 < hi) {
     const mid = (lo + hi) >> 1
-    if (pv.children[mid].getBoundingClientRect().top <= top + 1) lo = mid
+    if (children[mid].getBoundingClientRect().top <= top + 1) lo = mid
     else hi = mid
   }
-  const block = pv.children[lo] as HTMLElement
+  const block = children[lo] as HTMLElement
   const rect = block.getBoundingClientRect()
   const line = parseInt(block.dataset?.sourceLine || '0', 10)
   const fraction = (top - rect.top) / Math.max(rect.height, 1)
@@ -3158,7 +3134,7 @@ function captureReadingAnchor(pv: HTMLElement): ReadingAnchor | null {
 }
 
 function restoreReadingAnchor(pv: HTMLElement, anchor: ReadingAnchor) {
-  const children = Array.from(pv.children) as HTMLElement[]
+  const children = Array.from(groupedParagraphs ?? pv.children) as HTMLElement[]
   if (!children.length) return
   const lines = children.map((c) => parseInt(c.dataset.sourceLine || '0', 10) || 0)
   const block = children[pickAnchorIndex(lines, anchor)]
@@ -3240,7 +3216,7 @@ function prepareReadingPositionFor(newPath: string) {
 }
 
 function currentPreviewSourceLine(pv: HTMLElement): number {
-  const children = pv.children
+  const children = groupedParagraphs ?? pv.children
   if (!children.length) return 1
   const top = pv.getBoundingClientRect().top + 12
   let lo = 0
@@ -3468,7 +3444,10 @@ function flushReadingOnPageHide() {
   flushCurrentReadingPosition()
 }
 function flushReadingOnVisibility() {
-  if (document.visibilityState === 'hidden') flushCurrentReadingPosition()
+  if (document.visibilityState === 'hidden') {
+    flushCurrentReadingPosition()
+    void writeDraftSnapshot()
+  }
 }
 
 onMounted(async () => {
@@ -3539,7 +3518,7 @@ onMounted(async () => {
       // Native inset consumption already pads the WebView container; this CSS
       // variable + scrollIntoView is the editor-side fallback so the caret line
       // stays visible above the keyboard. Never during IME composition — that
-      // would fight cm-editor.ts's composing-period skip logic.
+      // would move the composing text under the keyboard.
       document.documentElement.style.setProperty(IME_HEIGHT_CSS_VAR, cssValue)
       if (editorView?.hasFocus && !editorView.composing && cssValue !== '0px') {
         editorView.dispatch({ effects: EditorView.scrollIntoView(editorView.state.selection.main.head) })
@@ -3722,7 +3701,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="main" :class="'mode-' + viewMode">
-      <div class="editor" ref="editorHost"></div>
+      <div class="editor" ref="editorHost" @compositionend="scheduleDraftSave"></div>
       <div
         class="preview"
         ref="previewEl"
@@ -3777,7 +3756,7 @@ onBeforeUnmount(() => {
     </footer>
     <div v-if="saveError" class="save-error" role="alert">
       <span>{{ saveError }}</span>
-      <button :disabled="saving" @click="writeDocument(retryAs)">重试</button>
+      <button :disabled="saving" @click="writeDocument(retryAs, retryUtf8)">重试</button>
       <button :disabled="saving" @click="saveAs">另存为</button>
     </div>
     <div v-if="exitConfirmVisible" class="modal-mask">
@@ -4337,6 +4316,11 @@ button svg, .status svg { flex: none; }
 .preview h2 { font-size: 1.25em; }
 .preview h3 { font-size: 1.125em; }
 .preview p { margin: 0 0 12px; }
+.preview > .preview-group {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--blocks) * 2.2lh);
+}
+.preview > .preview-group:first-child > :first-child { margin-top: 0; }
 .preview > :first-child { margin-top: 0; }
 .preview a { color: var(--accent-border); text-underline-offset: 3px; }
 .preview .katex-display { overflow-x: auto; padding-block: 3px; max-width: 100%; }

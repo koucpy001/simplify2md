@@ -24,10 +24,10 @@ jobs:
     # Gradle task added in plan todo 3 and are therefore never duplicated here;
     # the Windows/desktop gates stay exclusively in ci.yml.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -43,15 +43,15 @@ jobs:
       # runs `npm ci && npm run build -- --mode android` itself, so this workflow
       # deliberately has no separate frontend-build step of its own.
       - name: Set up Node.js (for the Gradle frontend-staging task)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: mdview/frontend/package-lock.json
 
       # Installs the SDK command-line tools (sdkmanager) and adds them to PATH.
       - name: Set up Android SDK command-line tools
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools'
           accept-android-sdk-licenses: true
@@ -95,11 +95,11 @@ jobs:
       # Pure-JVM tests, no emulator and no Robolectric (plan todo 9).
       - name: JVM unit tests
         working-directory: android
-        run: ./gradlew :app:testDebugUnitTest
+        run: ./gradlew --warning-mode all :app:testDebugUnitTest
 
       - name: Android lint
         working-directory: android
-        run: ./gradlew :app:lintDebug
+        run: ./gradlew --warning-mode all :app:lintDebug
 
       # Branch/PR runs have no release credentials by design (todo 21 owns the
       # credential switch), so the output stays unsigned here.
@@ -109,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "::warning::branch/PR builds are unsigned: release credentials are not available here (plan todo 21 owns the release credential switch)."
-          ./gradlew :app:assembleRelease
+          ./gradlew --warning-mode all :app:assembleRelease
 
       # The Gradle task from todo 3 stages the dist built with `--mode android`;
       # only that build mode bundles the Android @bridge shim defining
@@ -176,7 +176,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unsigned release APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: android-release-unsigned-apk
           path: android/app/build/outputs/apk/release/*.apk
@@ -185,7 +185,7 @@ jobs:
       # Runs even when an earlier gate failed, so lint findings stay inspectable.
       - name: Upload lint report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: android-lint-report
           path: android/app/build/reports/lint-results-debug.*

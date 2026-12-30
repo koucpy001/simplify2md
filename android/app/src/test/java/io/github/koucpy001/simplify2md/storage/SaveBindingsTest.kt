@@ -20,13 +20,24 @@ class SaveBindingsTest {
     fun encodesAndAppliesNewlineInMemoryBeforeWriting() {
         val fixture = Fixture()
 
-        runBlocking { fixture.bindings.saveFile(uri, "line1\nline2", "utf-8", "crlf") }
+        val digest = runBlocking { fixture.bindings.saveFile(uri, "line1\nline2", "utf-8", "crlf", Sha256.hex("old".toByteArray())) }
+        assertEquals(Sha256.hex(fixture.writer.writes.single()), digest)
 
         assertEquals(
             "the encoded CRLF bytes must be what reaches the document",
             "line1\r\nline2".toByteArray(Charsets.UTF_8).toList(),
             fixture.writer.writes.single().toList(),
         )
+    }
+
+    @Test
+    fun staleDestinationNeverReachesWriter() {
+        val fixture = Fixture()
+        val failure = runCatching {
+            runBlocking { fixture.bindings.saveFile(uri, "new", "utf-8", "lf", "stale") }
+        }.exceptionOrNull()
+        assertEquals(SaveFailure.TARGET_CHANGED, (failure as SaveException).kind)
+        assertEquals(0, fixture.writer.writes.size)
     }
 
     @Test

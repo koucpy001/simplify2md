@@ -132,10 +132,8 @@ export function createMarkdownState(
       markdown(),
       keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
       EditorView.updateListener.of((u) => {
-        // Skip while an IME composition is running — the committed text
-        // arrives in the final non-composing docChanged at compositionend
-        // (same pattern soloMD uses).
-        if (u.docChanged && !u.view.composing) onDocChanged(u.state.doc.toString())
+        // Android can finish composition without another docChanged transaction.
+        if (u.docChanged) onDocChanged(u.state.doc.toString())
       }),
     ],
   })

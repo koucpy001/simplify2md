@@ -149,8 +149,8 @@ export function OpenFile(): Promise<OpenResultLike> {
   return bridgeCall<OpenResultLike>('OpenFile', [])
 }
 
-export function SaveFile(path: string, content: string, encoding: string, newline: string): Promise<void> {
-  return bridgeCall<void>('SaveFile', [path, content, encoding, newline])
+export function SaveFile(path: string, content: string, encoding: string, newline: string, expected: string): Promise<string> {
+  return bridgeCall<string>('SaveFile', [path, content, encoding, newline, expected])
 }
 
 export function PickSavePath(defaultName: string): Promise<string> {

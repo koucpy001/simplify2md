@@ -25,11 +25,16 @@ async function openPaper(t, content, images) {
   t.after(() => page.close())
   page.setDefaultTimeout(5000)
   // Only serve the fixture's listed images. The Go suite checks filesystem decoding.
-  const doc = { path: 'paper.md', name: 'paper.md', content, encoding: 'utf-8', newline: 'lf' }
+  const doc = { sha256: 'initial', path: 'paper.md', name: 'paper.md', content, encoding: 'utf-8', newline: content.includes('\r\n') ? 'crlf' : 'lf' }
   const captured = { html: '', pdfHtml: '', zip: '' }
   await page.exposeFunction('hostCall', (method, ...args) => {
     if (method === 'LoadImageForSrc') return images.get(decodeURIComponent(args[0]))
-    if (method === 'SaveFile') doc.content = args[1]
+    if (method === 'GetFileState') return { exists: true, sha256: doc.sha256, size: doc.content.length }
+    if (method === 'SaveFile') {
+      doc.content = args[1]
+      doc.sha256 = 'hash:' + doc.content
+      return doc.sha256
+    }
     if (method === 'SaveZipExport') {
       captured.zip = args[1]
       return 'exports/' + args[0]
@@ -79,9 +84,39 @@ async function checkContent(page, count, formulas, blocks) {
   assert.ok(await page.evaluate(() => [...document.fonts].some(f => f.family === 'KaTeX_Size3' && f.status === 'loaded')))
 }
 
+test('packaged export retries an unavailable module and still opens PDF', async t => {
+  const { page, captured } = await openPaper(t, '# Retry\n\n$x$', new Map())
+  const start = async name => {
+    await page.getByRole('button', { name: '更多', exact: true }).click()
+    await page.getByRole('button', { name, exact: true }).click()
+  }
+  await page.route('**/export-tools-*.js', route => route.abort(), { times: 1 })
+  await start('导出 HTML')
+  await page.locator('.status').filter({ hasText: '加载失败' }).waitFor()
+  await start('导出 HTML')
+  await page.locator('.status').filter({ hasText: '已导出' }).waitFor()
+  assert.match(captured.html, /Retry/)
+  await start('导出 PDF')
+  await page.locator('.pdf-dialog').waitFor()
+  assert.equal(await page.locator('.pdf-dialog').evaluate(el => getComputedStyle(el).display), 'flex')
+  await page.locator('.pdf-preview-sheet').first().waitFor()
+  await page.locator('.pdf-dialog').getByRole('button', { name: '取消' }).click()
+  await page.locator('.pdf-dialog').waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('.app').evaluate(el => el.offsetHeight), page.viewportSize().height)
+})
+
+test('packaged ZIP retains UTF-8 BOM and CRLF bytes', async t => {
+  const content = '\uFEFF# 中文标题\r\n\r\n$x + y$\r\n'
+  const { page, captured } = await openPaper(t, content, new Map())
+  await page.getByRole('button', { name: '更多', exact: true }).click()
+  await page.getByRole('button', { name: '打包 ZIP', exact: true }).click()
+  const files = unzipSync(Buffer.from(await waitCaptured(() => captured.zip), 'base64'))
+  assert.deepEqual(Buffer.from(files['paper.md']), Buffer.from(content))
+})
+
 test('packaged KaTeX fonts, lazy images and save/reopen', async t => {
   const content = [
-    '# 图文', '积分 $\\int_0^1 x^2 dx$',
+    '\uFEFF# 图文', '积分 $\\int_0^1 x^2 dx$',
     '$$\n\\bigg[\\begin{matrix}1&2\\\\3&4\\end{matrix}\\bigg]\n$$',
     '![图一](<images/图 1.png>)', '段落\n\n'.repeat(50), '![图二](images/b.svg)',
   ].join('\n\n')
@@ -90,6 +125,7 @@ test('packaged KaTeX fonts, lazy images and save/reopen', async t => {
     ['images/b.svg', { mime: 'image/svg+xml', b64: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><circle r="8"/></svg>').toString('base64') }],
   ])
   const { page, doc } = await openPaper(t, content, images)
+  assert.deepEqual(await page.locator('.preview h1').allTextContents(), ['图文'])
   await checkContent(page, 2, 2, 1)
   await page.locator('.preview img').last().click()
   await page.locator('.img-lightbox-img').waitFor()

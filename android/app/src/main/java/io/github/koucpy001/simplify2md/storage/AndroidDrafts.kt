@@ -16,6 +16,7 @@ import java.io.File
 class AndroidDraftFileSystem(filesDir: File) : DraftFileSystem {
 
     private val dir = File(filesDir, DraftStore.DIR_NAME)
+    private val storage = AndroidBackupFileSystem(filesDir, DraftStore.DIR_NAME)
 
     override fun ensureDirectory() {
         if (!dir.exists()) dir.mkdirs()
@@ -26,13 +27,15 @@ class AndroidDraftFileSystem(filesDir: File) : DraftFileSystem {
         return if (file.isFile) runCatching { file.readText(Charsets.UTF_8) }.getOrNull() else null
     }
 
+    @Synchronized
     override fun write(name: String, content: String) {
         ensureDirectory()
-        File(dir, name).writeText(content, Charsets.UTF_8)
+        storage.writeAtomic(name, content.toByteArray(Charsets.UTF_8))
     }
 
+    @Synchronized
     override fun delete(name: String) {
-        File(dir, name).delete()
+        storage.delete(name)
     }
 
     override fun list(): List<DraftFile> =

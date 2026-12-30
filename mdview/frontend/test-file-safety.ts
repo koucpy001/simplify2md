@@ -5,6 +5,8 @@ import {
   AUTO_BACKUP_STORAGE_KEY,
   BACKUP_RETENTION,
   detectFileConflict,
+  planSaveTarget,
+  saveCompletion,
   draftPreview,
   formatFileSize,
   parseAutoBackup,
@@ -29,7 +31,7 @@ console.log('backup preference OK')
 assert.equal(detectFileConflict('abc', null), null)
 assert.equal(detectFileConflict('abc', undefined), null)
 // Missing or empty baseline cannot compare content, but deletion is always detectable.
-assert.equal(detectFileConflict('', { exists: true, sha256: 'new', size: 3 }), null)
+assert.equal(detectFileConflict('', { exists: true, sha256: 'new', size: 3 })?.kind, 'unreadable')
 assert.deepEqual(detectFileConflict('', { exists: false, sha256: '', size: 0 }), {
   kind: 'deleted',
   message: '文件已在外部被删除',
@@ -43,6 +45,20 @@ assert.deepEqual(detectFileConflict('old', { exists: false, sha256: '', size: 0 
   kind: 'deleted',
   message: '文件已在外部被删除',
 })
+const changed = { exists: true, sha256: 'new', size: 4 }
+const deleted = { exists: false, sha256: '', size: 0 }
+assert.equal(planSaveTarget(changed, 'old').conflict?.kind, 'modified')
+assert.equal(planSaveTarget(changed, 'old', 'new').conflict, null)
+assert.equal(planSaveTarget(changed, 'old', '').conflict?.kind, 'modified')
+assert.equal(planSaveTarget(deleted, 'old', '').conflict, null)
+assert.deepEqual(planSaveTarget(changed, null), { expected: 'new', conflict: null })
+assert.throws(() => planSaveTarget({ ...changed, sha256: '' }, null), /无法确认/)
+assert.throws(() => planSaveTarget(null, 'old'), /无法确认/)
+assert.throws(() => planSaveTarget({} as never, null), /无法确认/)
+assert.equal(saveCompletion(false, '', 'a', 'a'), 'ignore')
+assert.equal(saveCompletion(true, 'sha', 'a', 'ab'), 'dirty')
+assert.equal(saveCompletion(true, 'sha', 'a', 'a'), 'clean')
+assert.throws(() => saveCompletion(true, '', 'a', 'a'), /无法确认/)
 console.log('conflict detection OK')
 
 assert.match(describeReadError('SecurityException: Permission Denial'), /权限/)

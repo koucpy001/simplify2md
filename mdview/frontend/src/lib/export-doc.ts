@@ -239,19 +239,11 @@ export function replaceMissingImage(img: HTMLImageElement, reason: string): HTML
   return span
 }
 
-export function inlineImageElements(root: HTMLElement, src: string, dataUrl: string): void {
-  for (const img of Array.from(root.querySelectorAll<HTMLImageElement>('img'))) {
-    if ((img.getAttribute('src') || '') === src) {
-      img.setAttribute('src', dataUrl)
-    }
-  }
-}
-
 // ---- CSS ---------------------------------------------------------------------
 
 export const EXPORT_EXTRA_CSS = `
 /* v0.4.0 P1-05/P1-06 self-contained export styles */
-html, body.export-body { height: auto; min-height: 100%; margin: 0; padding: 0; }
+html.export-document, body.export-body { height: auto; min-height: 100%; margin: 0; padding: 0; }
 body.export-body { background: #fff; color: #1c293f; }
 .export-app { display: block; height: auto; min-height: 100vh; }
 .export-app .export-content.preview { overflow: visible; padding: 28px 28px 40px; max-width: 900px; margin: 0 auto; height: auto; min-height: 0; }
@@ -365,7 +357,7 @@ const EXPORT_CSP =
 
 function htmlDocument(title: string, body: string, css: string): string {
   return (
-    `<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n` +
+    `<!DOCTYPE html>\n<html lang="zh-CN" class="export-document">\n<head>\n` +
     `<meta charset="utf-8">\n` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">\n` +
     `<meta http-equiv="Content-Security-Policy" content="${EXPORT_CSP}">\n` +

@@ -32,13 +32,14 @@ export default defineConfig(({mode, command}) => ({
   plugins: [vue(), trimKatexFonts(), {
     // Emit the module worker in the same Rollup graph so both entry points
     // import one copy of markdown-it, KaTeX and highlight.js.
-    name: 'markdown-worker-url',
+    name: 'local-chunk-urls',
     resolveId(id) {
-      if (id === 'virtual:markdown-worker-url') return '\0' + id
+      if (id === 'virtual:markdown-worker-url' || id === 'virtual:export-tools-url') return '\0' + id
     },
     load(id) {
-      if (id !== '\0virtual:markdown-worker-url') return
-      const path = '/src/lib/markdown.worker.ts'
+      const path = id === '\0virtual:markdown-worker-url' ? '/src/lib/markdown.worker.ts'
+        : id === '\0virtual:export-tools-url' ? '/src/lib/export-tools.ts' : null
+      if (!path) return
       if (command === 'serve') return `export default "${path}"`
       const ref = this.emitFile({ type: 'chunk', id: fileURLToPath(new URL('.' + path, import.meta.url)) })
       return `export default import.meta.ROLLUP_FILE_URL_${ref}`

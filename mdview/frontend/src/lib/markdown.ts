@@ -830,13 +830,18 @@ function normalizeMathEscapes(source: string): string {
   return out.join('\n');
 }
 
+// Ignore only the file signature while parsing. Keep the original text for saving.
+function withoutBom(source: string): string {
+  return source.startsWith('\uFEFF') ? source.slice(1) : source;
+}
+
 /**
  * Run the source through every leniency preprocessor (inline-HTML-block
  * unwrapping, malformed table-delimiter repair, list re-indent) that makes
  * AI/PDF-exported Markdown render like Typora/Obsidian.
  */
 function preprocessMarkdown(source: string): string {
-  let s = normalizeTableDelimiters(unwrapInlineHtmlBlocks(source || ''));
+  let s = normalizeTableDelimiters(unwrapInlineHtmlBlocks(withoutBom(source || '')));
   s = normalizeMathEscapes(s);
   return normalizeListIndent(s);
 }
@@ -968,7 +973,7 @@ export function renderMarkdown(source: string): string {
  *   imageRoot: '/Users/foo/blog/assets'
  */
 export function extractImageRoot(source: string): string | null {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source);
+  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(withoutBom(source));
   if (!m) return null;
   const fm = m[1];
   const im = /^(?:imageRoot|image_root|typora-root-url)\s*:\s*(.+?)\s*$/m.exec(fm);
@@ -984,7 +989,7 @@ export interface OutlineItem {
 }
 
 export function extractOutline(source: string): OutlineItem[] {
-  const lines = source.split('\n');
+  const lines = withoutBom(source).split('\n');
   const items: OutlineItem[] = [];
   let inFence = false;
   // Front matter (`---` … `---`) is not part of the document body: its closing

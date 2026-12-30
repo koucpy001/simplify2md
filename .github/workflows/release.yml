@@ -15,18 +15,18 @@ jobs:
     name: Windows portable + NSIS installer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0  # 完整历史：release-notes 需要 git describe/log
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25'
           cache-dependency-path: mdview/go.sum
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: mdview/frontend/package-lock.json
 
@@ -95,7 +95,7 @@ jobs:
             printf '%s\n' "$commits"
           } > release-notes.md
 
-      # 上传前先平铺到统一 staging 目录：upload-artifact@v4 对多个不同层级的路径
+      # 上传前先平铺到统一 staging 目录：upload-artifact 对多个不同层级的路径
       # 会按最小公共祖先（仓库根）保留目录结构，直接上传会让 publish 下载出
       # dist/mdview/build/bin/… 的嵌套布局（v0.3.0-rc1 首跑 publish 即因此失败）。
       - name: Stage Windows artifacts
@@ -107,7 +107,7 @@ jobs:
           cp release-notes.md dist/
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: windows-dist
           path: dist
@@ -116,22 +116,22 @@ jobs:
     name: Android signed release APK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
 
       # SDK 安装与 .github/workflows/android-ci.yml 保持一致：必须显式传 packages，
       # 否则 action 走默认行为尝试安装早已下架的 `tools` 包并失败
       # （"Failed to find package 'tools'"，v0.3.0-rc1 首跑即因此变红）。
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools'
           accept-android-sdk-licenses: true
@@ -207,7 +207,7 @@ jobs:
           cp "$APK" "simplify2md-${GITHUB_REF_NAME}.apk"
 
       - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: android-dist
           path: android/simplify2md-${{ github.ref_name }}.apk
@@ -217,17 +217,17 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-windows, build-android]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       # 显式声明下载路径：两件 Windows 产物 + release-notes.md 平铺到 dist/
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: windows-dist
           path: dist
 
       - name: Download Android artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: android-dist
           path: dist
@@ -235,43 +235,8 @@ jobs:
       - name: Show downloaded files
         run: find dist -type f | sort
 
-      # --latest 仅用于正式版 tag；预发布必须 --prerelease（不得标记为 Latest）
-      - name: Compute LATEST_FLAG
-        id: flag
+      - name: Create the release without replacing existing assets
         env:
+          GH_TOKEN: ${{ github.token }}
           DRAFT_TAG: ${{ vars.RELEASE_DRAFT_TAG }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REF_NAME" == "$DRAFT_TAG" ]]; then
-            echo "value=--draft" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "value=--latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=--prerelease" >> "$GITHUB_OUTPUT"
-          fi
-
-      # 幂等发布：rc 迭代会强移标签重跑，上一轮留下的 Release 对象会让 create
-      # 报 "already exists"（v0.3.0-rc1 第 4 轮即因此失败）。只删 Release 对象——
-      # 绝不带 --cleanup-tag，否则会把刚移动过的新标签一并删掉。
-      - name: Delete a stale release object (idempotent re-publish)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release delete "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --yes
-          fi
-
-      - name: Create the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" \
-            --verify-tag \
-            --title "simplify2md $GITHUB_REF_NAME" \
-            --notes-file dist/release-notes.md \
-            "${{ steps.flag.outputs.value }}" \
-            dist/simplify2md.exe \
-            dist/simplify2md-amd64-installer.exe \
-            "dist/simplify2md-${GITHUB_REF_NAME}.apk"
+        run: bash .github/scripts/publish.sh

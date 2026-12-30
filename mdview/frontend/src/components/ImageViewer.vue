@@ -277,7 +277,15 @@ function onPointerMove(e: PointerEvent) {
 
 function onPointerUp(e: PointerEvent) {
   const wasSingle = pointers.size === 1
-  pointers.delete(e.pointerId)
+  if (!pointers.delete(e.pointerId)) return
+  if (e.type === 'pointercancel') {
+    state.value = pinch?.state ?? drag?.state ?? state.value
+    pointers.clear()
+    drag = null
+    pinch = null
+    lastTap = { t: 0, x: 0, y: 0 }
+    return
+  }
   if (pointers.size === 0) {
     const start = gestureStart
     if (

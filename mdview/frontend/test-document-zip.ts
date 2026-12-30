@@ -9,6 +9,11 @@ for (const unsafe of ['../secret.png', '..%2Fsecret.png', 'a/../../b.png', 'C:\\
 assert.throws(() => zipImagePath('a.png', '../assets'))
 assert.throws(() => zipImagePath('a%2fb.png', ''))
 assert.equal(zipImagePath('图%201.png', './素材'), '素材/图 1.png')
+assert.equal(zipImagePath('图%201+a.png?v=1#id', 'my%20pics'), 'my pics/图 1+a.png')
+assert.equal(zipImagePath('a%23b.jpg#hash', ''), 'a#b.jpg')
+for (const root of ['%2e%2e', 'a%2Fb', '%5croot', '/', '/dir', 'C:/a']) {
+  assert.throws(() => zipImagePath('a.jpg', root))
+}
 const source = '![a](a/图%201.png)\n![b](b/图%201.png)\n![a](a/图%201.png)'
 const files = unzipSync(packDocument('测试.md', source, new Map([
   ['a/图 1.png', new Uint8Array([1])], ['b/图 1.png', new Uint8Array([2])],

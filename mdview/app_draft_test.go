@@ -66,8 +66,8 @@ func TestDraftRejectedKeys(t *testing.T) {
 	dir := a.autosaveDir()
 	bad := []string{
 		"../../../etc/passwd",
-		"..%2F",            // encoded separator, still not 40-hex/untitled
-		"..\\..\\win.ini",  // windows separator
+		"..%2F",           // encoded separator, still not 40-hex/untitled
+		"..\\..\\win.ini", // windows separator
 		"short",
 		"ABCDEF0123456789ABCDEF0123456789ABCDEF0Z", // 41 chars, non-hex tail
 		"",
@@ -157,5 +157,68 @@ func TestClearRecents(t *testing.T) {
 	}
 	if strings.Contains(string(b), "/tmp/three.md") {
 		t.Fatalf("LastFile not cleared: %s", b)
+	}
+}
+
+func TestDraftInterruptedReplacement(t *testing.T) {
+	a := newDraftApp(t)
+	if err := a.SaveDraft("untitled", "old"); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(a.draftDir, "untitled.md")
+	// A hard link retains the old file even when the current name is replaced.
+	previous := filepath.Join(a.draftDir, "old")
+	if err := os.Link(file, previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SaveDraft("untitled", "new"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(previous); err != nil || string(b) != "old" {
+		t.Fatalf("old bytes = %q, %v", b, err)
+	}
+	if err := os.WriteFile(file+".incomplete.tmp", []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ClearDraft("untitled"); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := a.ListDrafts(); err != nil || len(list) != 0 {
+		t.Fatalf("drafts = %v, %v", list, err)
+	}
+}
+
+func TestWatchRapidExternalChanges(t *testing.T) {
+	a := newDraftApp(t)
+	path := filepath.Join(a.configDir, "快速修改.md")
+	a.allowWrite(path)
+	digest, err := a.SaveFile(path, "one", "utf-8", "lf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.stopWatching()
+	events := make(chan struct{}, 8)
+	a.startWatching(path, digest, func() { events <- struct{}{} })
+	if err := os.WriteFile(path, []byte("one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-events:
+		t.Fatal("same bytes signalled a change")
+	case <-time.After(120 * time.Millisecond):
+	}
+	for _, change := range []func() error{
+		func() error { return os.WriteFile(path, []byte("two"), 0600) },
+		func() error { return writeFileAtomic(path, []byte("three")) },
+		func() error { return os.Remove(path) },
+	} {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-events:
+		case <-time.After(2 * time.Second):
+			t.Fatal("missed external update")
+		}
 	}
 }

@@ -12,6 +12,26 @@ import org.junit.Test
  */
 class DraftStoreTest {
 
+    @get:org.junit.Rule val temp = org.junit.rules.TemporaryFolder()
+
+    @Test
+    fun interruptedWriteKeepsLastCompleteDraft() {
+        val store = DraftStore(AndroidDraftFileSystem(temp.root))
+        store.save("untitled", "old")
+        val tmp = temp.root.resolve(DraftStore.DIR_NAME).resolve("untitled.md.tmp")
+        // A directory in place of the staging file forces a write error.
+        assertTrue(tmp.mkdir())
+        assertTrue(runCatching { store.save("untitled", "partial") }.isFailure)
+        assertEquals("old", store.load("untitled"))
+        assertTrue(tmp.delete())
+        tmp.writeText("interrupted")
+        assertEquals(1, store.list().size)
+        store.clear("untitled")
+        assertTrue(store.list().isEmpty())
+        store.save("untitled", "new")
+        assertEquals("new", store.load("untitled"))
+    }
+
     private val k1 = "a".repeat(40)
     private val k2 = "b".repeat(40)
     private val k3 = "c".repeat(40)

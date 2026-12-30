@@ -53,6 +53,14 @@ console.log(`fixture: ${md.length} chars -> ${html.length} chars of html`)
 auditCore('fixture', md, html)
 check('fixture: front matter rendered', /md-frontmatter/.test(html))
 check('fixture: imageRoot extracted', extractImageRoot(md) === './images')
+
+const bomHeading = '\uFEFF# 首行标题\r\n\r\n正文\uFEFF末尾'
+check('BOM: render first heading and retain interior character', /<h1\b/.test(renderMarkdown(bomHeading)) && renderMarkdown(bomHeading).includes('正文\uFEFF末尾'))
+check('BOM: first heading in outline', extractOutline(bomHeading)[0]?.text === '首行标题')
+const bomYaml = '\uFEFF---\r\nimageRoot: ./图片\r\n---\r\n# 正文'
+check('BOM: imageRoot extracted', extractImageRoot(bomYaml) === './图片')
+check('BOM: skip YAML and preserve source lines', extractOutline(bomYaml).length === 1 && extractOutline(bomYaml)[0].line === 4)
+check('BOM: render YAML as front matter', renderMarkdown(bomYaml) === renderMarkdown(bomYaml.slice(1)))
 check('fixture: malformed table repaired', (html.match(/<table/gi) || []).length >= 2, 'need the repaired md table + the raw HTML one')
 check('fixture: CJK emphasis parses', !html.includes('**限制：**'), 'literal asterisks must not survive')
 check('fixture: task list items', /task-list-item/.test(html))

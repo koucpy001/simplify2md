@@ -12,9 +12,15 @@ function safeEntry(path: string): string {
 }
 
 export function zipImagePath(src: string, root: string): string {
-  if (/%2f|%5c/i.test(src)) throw new Error('ZIP 不支持编码的路径分隔符：' + src)
-  const relative = safeEntry(decodeURIComponent(src))
-  return root && root !== '.' && root !== './' ? safeEntry(root.replace(/[\\/]$/, '') + '/' + relative) : relative
+  const path = src.trim().split(/[?#]/, 1)[0]
+  const decode = (part: string) => {
+    if (/%2f|%5c/i.test(part)) throw new Error('ZIP 不支持编码的路径分隔符：' + part)
+    return decodeURIComponent(part)
+  }
+  const relative = safeEntry(decode(path))
+  const base = decode(root.trim()).replaceAll('\\', '/')
+  if (!base || base === '.' || base === './') return relative
+  return safeEntry(base.replace(/\/$/, '') + '/' + relative)
 }
 
 export function packDocument(name: string, source: string, images: Map<string, Uint8Array>): Uint8Array {
