@@ -42,6 +42,10 @@ export function ListDrafts() {
   return window['go']['main']['App']['ListDrafts']();
 }
 
+export function ListWorkspace(arg1, arg2) {
+  return window['go']['main']['App']['ListWorkspace'](arg1, arg2);
+}
+
 export function LoadBackup(arg1, arg2) {
   return window['go']['main']['App']['LoadBackup'](arg1, arg2);
 }
@@ -62,8 +66,16 @@ export function PickSavePath(arg1) {
   return window['go']['main']['App']['PickSavePath'](arg1);
 }
 
+export function PickWorkspace() {
+  return window['go']['main']['App']['PickWorkspace']();
+}
+
 export function ReadFileAt(arg1) {
   return window['go']['main']['App']['ReadFileAt'](arg1);
+}
+
+export function ReadWorkspaceText(arg1, arg2) {
+  return window['go']['main']['App']['ReadWorkspaceText'](arg1, arg2);
 }
 
 export function RemoveRecent(arg1) {
@@ -112,4 +124,8 @@ export function SetStartupArgs(arg1) {
 
 export function SetTitle(arg1) {
   return window['go']['main']['App']['SetTitle'](arg1);
+}
+
+export function SetWorkspaceDocuments(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SetWorkspaceDocuments'](arg1, arg2, arg3);
 }

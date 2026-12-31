@@ -1,8 +1,8 @@
 // Parity gate for the `@bridge` shim (plan todo 6 / Verification strategy).
 //
 // The desktop and Android shims MUST expose exactly the same runtime value
-// exports: the fixed 30-symbol contract
-//   - 27 App functions
+// exports: the fixed 34-symbol contract
+//   - 31 App functions
 //   - EventsOn
 //   - BrowserOpenURL
 //   - notifyBridgeReady
@@ -33,7 +33,10 @@ const EXPECTED: string[] = [
   'LoadBackup',
   'LoadDraft',
   'LoadImageForSrc',
+  'ListWorkspace',
+  'ReadWorkspaceText',
   'OpenFile',
+  'PickWorkspace',
   'PickSavePath',
   'ReadFileAt',
   'RemoveRecent',
@@ -47,6 +50,7 @@ const EXPECTED: string[] = [
   'SetDirty',
   'SetImmersive',
   'SetTitle',
+  'SetWorkspaceDocuments',
   'notifyBridgeReady',
 ].sort()
 
@@ -59,12 +63,12 @@ function runtimeExports(mod: object): string[] {
 const wails = runtimeExports(wailsBridge)
 const android = runtimeExports(androidBridge)
 
-console.log('expected (30): ' + EXPECTED.join(', '))
+console.log('expected (34): ' + EXPECTED.join(', '))
 console.log('wails   (' + wails.length + '): ' + wails.join(', '))
 console.log('android (' + android.length + '): ' + android.join(', '))
 
-assert.deepStrictEqual(wails, EXPECTED, 'bridge.wails.ts runtime exports must equal the 30-symbol contract')
-assert.deepStrictEqual(android, EXPECTED, 'bridge.android.ts runtime exports must equal the 30-symbol contract')
+assert.deepStrictEqual(wails, EXPECTED, 'bridge.wails.ts runtime exports must equal the 34-symbol contract')
+assert.deepStrictEqual(android, EXPECTED, 'bridge.android.ts runtime exports must equal the 34-symbol contract')
 assert.deepStrictEqual(wails, android, 'both @bridge shims must export the identical runtime set')
 
 for (const [label, mod] of [['wails', wailsBridge], ['android', androidBridge]] as const) {
@@ -75,4 +79,4 @@ for (const [label, mod] of [['wails', wailsBridge], ['android', androidBridge]] 
 }
 
 console.log('')
-console.log('PARITY OK: both @bridge shims export the identical 30-symbol runtime set.')
+console.log('PARITY OK: both @bridge shims export the identical 34-symbol runtime set.')

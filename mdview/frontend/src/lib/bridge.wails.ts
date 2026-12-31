@@ -13,6 +13,7 @@
 // ../../wailsjs are NEVER edited (wails regenerates them).
 
 import {
+  SaveZipExport as saveZip,
   GetRecents as wailsGetRecents,
   OpenFile as wailsOpenFile,
   ReadFileAt as wailsReadFileAt,
@@ -29,6 +30,10 @@ import type {
   UpdateInfoLike,
 } from './bridge.types'
 
+export async function SaveZipExport(defaultName: string, blob: Blob, sourcePath: string, encode: (b: Blob)=>Promise<string>) {
+  return saveZip(defaultName, await encode(blob), sourcePath)
+}
+
 // Shape-identical bindings: re-exported unchanged (pure pass-through).
 export {
   CheckForUpdate,
@@ -40,6 +45,9 @@ export {
   GetStartupFile,
   ListBackups,
   ListDrafts,
+  ListWorkspace,
+  ReadWorkspaceText,
+  PickWorkspace,
   LoadBackup,
   LoadDraft,
   LoadImageForSrc,
@@ -51,10 +59,10 @@ export {
   SaveHtmlExport,
   SaveImageAs,
   SavePdfExport,
-  SaveZipExport,
   SetDirty,
   SetImmersive,
   SetTitle,
+  SetWorkspaceDocuments,
 } from '../../wailsjs/go/main/App'
 export { EventsOn, BrowserOpenURL } from '../../wailsjs/runtime/runtime'
 
@@ -108,7 +116,7 @@ export async function GetRecents(): Promise<RecentEntryLike[]> {
 }
 
 // Desktop has no startup-ready handshake: the Wails runtime exists before the
-// page script runs, so there is nothing to signal. Part of the fixed 30-symbol
+// page script runs, so there is nothing to signal. Part of the fixed 34-symbol
 // cross-platform contract (Android forwards this to window.__bridge.__bridgeReady).
 export function notifyBridgeReady(): void {
   // intentionally empty on desktop

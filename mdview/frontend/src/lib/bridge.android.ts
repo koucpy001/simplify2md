@@ -14,7 +14,7 @@
 //                    window.__bridgeEmit(name, payloadJson)
 //                    window.__bridgeReset()
 //
-// The 30 exported symbols are identical to bridge.wails.ts; test-bridge-parity.ts
+// The 34 exported symbols are identical to bridge.wails.ts; test-bridge-parity.ts
 // enforces that.
 
 import type {
@@ -26,6 +26,7 @@ import type {
   OpenResultLike,
   RecentEntryLike,
   UpdateInfoLike,
+  WorkspaceEntry,
 } from './bridge.types'
 
 export type {
@@ -143,7 +144,23 @@ if (typeof window !== 'undefined') {
   }
 }
 
-// ---- the 27 App functions ---------------------------------------------------
+// ---- the 31 App functions ---------------------------------------------------
+
+export function SetWorkspaceDocuments(path: string, digest: string, paths: string[]): Promise<void> {
+  return bridgeCall<void>('SetWorkspaceDocuments', [path, digest, paths])
+}
+
+export function PickWorkspace(): Promise<string> {
+  return bridgeCall<string>('PickWorkspace', [])
+}
+
+export function ReadWorkspaceText(root: string, path: string): Promise<string> {
+  return bridgeCall<string>('ReadWorkspaceText', [root, path])
+}
+
+export function ListWorkspace(root: string, directory: string): Promise<WorkspaceEntry[]> {
+  return bridgeCall<WorkspaceEntry[]>('ListWorkspace', [root, directory])
+}
 
 export function OpenFile(): Promise<OpenResultLike> {
   return bridgeCall<OpenResultLike>('OpenFile', [])
@@ -246,8 +263,24 @@ export function RevealImage(src: string, filePath: string, imageRoot: string): P
   return bridgeCall<void>('RevealImage', [src, filePath, imageRoot])
 }
 
-export function SaveZipExport(defaultName: string, encoded: string, sourcePath: string): Promise<string> {
-  return bridgeCall<string>('SaveZipExport', [defaultName, encoded, sourcePath])
+export async function SaveZipExport(defaultName: string, blob: Blob, sourcePath: string, encode: (b: Blob)=>Promise<string>): Promise<string> {
+  // Encode one slice at a time. Multiples of three avoid intermediate padding.
+  const size = 768 * 1024
+  const id = nextRequestId()
+  const total = Math.ceil(blob.size / size)
+  if (!total) throw Error('ZIP 数据无效')
+  try {
+    for (let index=0; ; index++) {
+      const part = await encode(blob.slice(index*size, (index+1)*size))
+      const args = [defaultName, part, sourcePath]
+      const result = await bridgeCall<string>('SaveZipExport', total===1 ? args : [...args,id,index,total])
+      if (index===total-1) return result
+      if (result !== 'next') throw Error('ZIP 分块写入失败')
+    }
+  } catch (error) {
+    if (total>1) void bridgeCall('SaveZipExport', ['', '', '', id]).catch(() => {})
+    throw error
+  }
 }
 
 export function SaveHtmlExport(defaultName: string, html: string, sourcePath: string): Promise<string> {

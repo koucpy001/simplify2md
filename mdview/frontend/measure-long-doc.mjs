@@ -51,8 +51,10 @@ try {
   browser = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : undefined })
   const results = []
   for (const sample of SAMPLES) {
+    if (args.search && sample.name !== '1 MiB') continue
     const doc = makeDoc(sample.bytes, sample.name.replace(/\s+/g, '_'))
     for (const mode of ['split', 'preview', 'edit']) {
+      if (args.search && mode !== 'split') continue
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
       page.setDefaultTimeout(30000)
       await page.addInitScript((viewMode) => {
@@ -126,6 +128,11 @@ try {
 
       const editTimes = []
       if (mode === 'split') {
+        if (args.search) {
+          await page.keyboard.press('Control+f')
+          await page.getByLabel('查找内容').fill('章节 88')
+          await page.locator('.preview mark.find-hit').first().waitFor({state:'attached'})
+        }
         await page.locator('.cm-content').click()
         await page.keyboard.press('Control+End')
         for (let i = 0; i < WARMUP; i++) {

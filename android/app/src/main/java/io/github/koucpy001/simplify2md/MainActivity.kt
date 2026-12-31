@@ -50,6 +50,7 @@ import io.github.koucpy001.simplify2md.image.AndroidImageDocumentWriter
 import io.github.koucpy001.simplify2md.image.AndroidImageSaveLauncher
 import io.github.koucpy001.simplify2md.image.AndroidTreeGrantPersistence
 import io.github.koucpy001.simplify2md.image.AndroidTreeLauncher
+import io.github.koucpy001.simplify2md.storage.WorkspaceBindings
 import io.github.koucpy001.simplify2md.image.ImageBindings
 import io.github.koucpy001.simplify2md.image.ImageFileBindings
 import io.github.koucpy001.simplify2md.image.ImageSaveStore
@@ -78,6 +79,7 @@ import io.github.koucpy001.simplify2md.storage.AndroidWebViewPdfRenderer
 import io.github.koucpy001.simplify2md.storage.DraftBindings
 import io.github.koucpy001.simplify2md.storage.DraftStore
 import io.github.koucpy001.simplify2md.storage.ExportBindings
+import io.github.koucpy001.simplify2md.storage.ZipTransfer
 import io.github.koucpy001.simplify2md.storage.ExportStore
 import io.github.koucpy001.simplify2md.storage.FileSafetyBindings
 import io.github.koucpy001.simplify2md.storage.ForegroundRefreshIo
@@ -146,11 +148,13 @@ class MainActivity : Activity() {
 
     /** The tree picker for relative-image authorization (todo 13c). */
     private lateinit var treeLauncher: AndroidTreeLauncher
+    private val workspace by lazy { WorkspaceBindings(this) }
 
     /** Save-as destination picker for image files (v0.4.0 P1-03). */
     private lateinit var imageSaveLauncher: AndroidImageSaveLauncher
 
     /** Destination picker for HTML / PDF export (v0.4.0 P1-05/P1-06). */
+    private val zipTransfer by lazy { ZipTransfer(cacheDir) }
     private lateinit var exportSaveLauncher: AndroidExportSaveLauncher
 
     /** Immersive reading bars + keep-awake state (v0.4.0 P1-01). */
@@ -410,6 +414,7 @@ class MainActivity : Activity() {
                 }
             },
         )
+        workspace.registerOn(bridge, treeStore::selectWorkspace)
         val imageCoordinator = RelativeImageTreeCoordinator(treeStore, treeLauncher)
         treeLauncher.setLateResultHandler { result -> imageCoordinator.onLauncherResult(result) }
         val imageResolver = RelativeImageResolver(
@@ -446,6 +451,7 @@ class MainActivity : Activity() {
                 writer = AndroidExportDocumentWriter(contentResolver),
                 pdfRenderer = AndroidWebViewPdfRenderer(this),
             ),
+            zipTransfer,
         ).registerOn(bridge)
 
         // Immersive reading (P1-01): hide/show system bars and hold the screen
@@ -491,6 +497,16 @@ class MainActivity : Activity() {
             statDetector = CommonHanStatisticDetector,
         ).registerOn(bridge)
         RecentsBindings(recents).registerOn(bridge)
+        bridge.registerHandler(io.github.koucpy001.simplify2md.bridge.BridgeMethods.SET_WORKSPACE_DOCUMENTS) { args ->
+            val active = args.getString(0)
+            val tabs = args.getJSONArray(2)
+            val paths = (0 until tabs.length()).map { tabs.getString(it) }.toSet()
+            val changed = recents.current().orEmpty() != active
+            recents.setWorkspace(active, paths)
+            treeStore.protectDocuments((paths + active).mapNotNull { documentIdOf(it) }.toSet())
+            if (changed) imageCoordinator.onDocumentLoaded(active)
+            null
+        }
 
         // Foreground refresh (todo 19): the resumable replacement for the desktop
         // fsnotify watcher. Dirty -> only the existing file-changed prompt; clean
@@ -665,6 +681,7 @@ class MainActivity : Activity() {
         val root = failed.parent as? FrameLayout
         // The renderer is gone. Do not evaluate the normal JS reset on a dead view.
         bridge.dispose()
+        zipTransfer.close()
         immersiveController.set(false, false)
         root?.removeView(failed)
         failed.destroy()
@@ -687,6 +704,7 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         // The reconciliation gate creates the pickers only after the WebView
         // exists; a result arriving before that has no launcher to route to.
+        if (workspace.onActivityResult(requestCode, resultCode, data)) return
         if (::safLauncher.isInitialized && safLauncher.onActivityResult(requestCode, resultCode, data)) {
             return
         }
@@ -865,6 +883,7 @@ class MainActivity : Activity() {
         if (::mediaTokens.isInitialized) {
             mediaTokens.clear()
         }
+        zipTransfer.close()
         super.onDestroy()
     }
 

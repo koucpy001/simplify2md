@@ -7,7 +7,7 @@ package io.github.koucpy001.simplify2md.bridge
  * every other name is rejected before any lookup happens. The set is written
  * out literally so no reflective or classpath-driven dispatch can widen it.
  *
- * The fixed cross-platform `@bridge` export set is 30 symbols: these 27 App
+ * The fixed cross-platform `@bridge` export set is 34 symbols: these 31 App
  * functions plus `BrowserOpenURL` (also a `__bridgeCall` method), and two that
  * do not travel through `__bridgeCall` — `EventsOn` (JS-local event registry)
  * and `notifyBridgeReady` (separate `__bridgeReady` interface method).
@@ -16,6 +16,10 @@ package io.github.koucpy001.simplify2md.bridge
  */
 object BridgeMethods {
 
+    const val SET_WORKSPACE_DOCUMENTS = "SetWorkspaceDocuments"
+    const val PICK_WORKSPACE = "PickWorkspace"
+    const val READ_WORKSPACE_TEXT = "ReadWorkspaceText"
+    const val LIST_WORKSPACE = "ListWorkspace"
     const val OPEN_FILE = "OpenFile"
     const val SAVE_FILE = "SaveFile"
     const val PICK_SAVE_PATH = "PickSavePath"
@@ -46,6 +50,10 @@ object BridgeMethods {
     const val SAVE_ZIP_EXPORT = "SaveZipExport"
 
     val WHITELIST: Set<String> = setOf(
+        SET_WORKSPACE_DOCUMENTS,
+        PICK_WORKSPACE,
+        LIST_WORKSPACE,
+        READ_WORKSPACE_TEXT,
         OPEN_FILE,
         SAVE_FILE,
         PICK_SAVE_PATH,
@@ -76,8 +84,8 @@ object BridgeMethods {
         SAVE_ZIP_EXPORT,
     )
 
-    /** The 27 App functions of the fixed export set; `BrowserOpenURL` is not counted. */
-    const val APP_FUNCTION_COUNT = 27
+    /** The 31 App functions of the fixed export set; `BrowserOpenURL` is not counted. */
+    const val APP_FUNCTION_COUNT = 31
 
     fun isKnown(method: String): Boolean = WHITELIST.contains(method)
 }

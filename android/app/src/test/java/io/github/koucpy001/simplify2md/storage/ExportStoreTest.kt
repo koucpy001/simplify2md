@@ -19,11 +19,11 @@ class ExportStoreTest {
         val writer = RecordingWriter()
         val store = store(launcher, writer)
         val payload = byteArrayOf(80, 75, 3, 4, 0, -1)
-        store.saveZip("论文.zip", payload, "")
+        store.saveZip("论文.zip", payload.inputStream(), "")
         assertEquals("application/zip", launcher.lastMime)
         assertArrayEquals(byteArrayOf(80, 75, 3, 4, 0, -1), writer.bytes)
         assertToken("export-target-is-source") {
-            store.saveZip("论文.zip", payload, "content://exports/out")
+            store.saveZip("论文.zip", payload.inputStream(), "content://exports/out")
         }
         assertEquals(1, writer.calls)
     }
@@ -88,11 +88,11 @@ class ExportStoreTest {
         var bytes: ByteArray? = null
         var failure: Exception? = null
         var calls = 0
-        override fun write(uri: String, bytes: ByteArray) {
+        override fun write(uri: String, input: java.io.InputStream) {
             calls++
             failure?.let { throw it }
             this.uri = uri
-            this.bytes = bytes
+            this.bytes = input.readBytes()
         }
     }
 

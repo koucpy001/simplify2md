@@ -134,8 +134,30 @@ export function mapBlockMatchResults(
   return { matches, error: '', capped, blocks }
 }
 
+// The incremental renderer replaces edited groups and retains untouched ones.
+const painted = new WeakMap<Element, { query: string; sensitive: boolean; count: number; limit: number }>()
+
+export function highlightGroups(root: HTMLElement, query: string, opts: SearchOptions) {
+  let remaining = MAX_PREVIEW_MARKS
+  for (const group of Array.from(root.children) as HTMLElement[]) {
+    const old = painted.get(group)
+    if (old && old.query === query && old.sensitive === opts.caseSensitive && old.limit === remaining) {
+      remaining -= old.count
+      continue
+    }
+    clearPreviewHighlights(group)
+    const count = remaining ? applyPreviewHighlights(group,
+      findPreviewMatches(collectPreviewBlocks(group), query, opts, remaining), -1, remaining) : 0
+    painted.set(group, {query, sensitive:opts.caseSensitive, count, limit:remaining})
+    remaining -= count
+  }
+}
+
 export function clearPreviewHighlights(root: HTMLElement | null): void {
   if (!root) return
+  if (!root.classList.contains('preview-group')) {
+    root.querySelectorAll('.preview-group').forEach(group => painted.delete(group))
+  }
   root.querySelectorAll('mark.find-hit').forEach((mark) => {
     const parent = mark.parentNode
     if (!parent) return

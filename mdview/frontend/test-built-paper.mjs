@@ -29,6 +29,7 @@ async function openPaper(t, content, images) {
   const captured = { html: '', pdfHtml: '', zip: '' }
   await page.exposeFunction('hostCall', (method, ...args) => {
     if (method === 'LoadImageForSrc') return images.get(decodeURIComponent(args[0]))
+    if (method === 'OpenFile') return { ...doc, name: 'note.md', path: 'note.md', content:'# 第二份文档' }
     if (method === 'GetFileState') return { exists: true, sha256: doc.sha256, size: doc.content.length }
     if (method === 'SaveFile') {
       doc.content = args[1]
@@ -152,6 +153,42 @@ test('hybrid_auto paper renders all figures and formulas', { skip: !existsSync(p
   }
   const { page } = await openPaper(t, readFileSync(paper, 'utf8'), images)
   await checkContent(page, 13, 62, 16)
+})
+
+test('workspace P1 hybrid_auto warm switch preserves the paper and its reading position', { skip: !existsSync(paper) }, async t => {
+  const images = new Map()
+  for (let i=1;i<=13;i++) {
+    const src = 'images/figure-' + i + '.jpg'
+    images.set(src,{mime:'image/jpeg',b64:readFileSync('../../hybrid_auto/'+src,'base64')})
+  }
+  const {page} = await openPaper(t, readFileSync(paper, 'utf8'), images)
+  await page.setViewportSize({width:1280,height:800})
+  const tap = name => page.getByRole('button',{name,exact:true}).click()
+  await tap('更多')
+  await tap('文档工作区')
+  await tap('收起工作区')
+  await page.locator('.preview').evaluate(p=>{p.scrollTop=1500})
+  await page.waitForTimeout(300)
+  await tap('打开')
+  await page.locator('.preview h1').filter({hasText:'第二份文档'}).waitFor()
+  const times=await page.evaluate(async()=>{
+    const results=[]
+    const [paper, note]=document.querySelectorAll('.doc-tab button:first-child')
+    for(let i=0;i<23;i++){
+      const start=performance.now()
+      paper.click()
+      await new Promise(requestAnimationFrame)
+      if(document.querySelectorAll('.preview .katex').length!==62) throw Error('missing math')
+      if(i>=3) results.push(performance.now()-start)
+      if(i===22)break
+      note.click()
+      await new Promise(requestAnimationFrame)
+    }
+    return results.sort((a,b)=>a-b)
+  })
+  console.log('paper switch median / p95',times[9],times[18])
+  assert.ok(await page.locator('.preview').evaluate(p=>p.scrollTop>1000))
+  await checkContent(page,13,62,16)
 })
 
 async function waitCaptured(getter, timeout = 10000) {
@@ -428,4 +465,52 @@ test('packaged Markdown worker shares the renderer and parses math and highlight
   await page.keyboard.press('Control+z')
   await page.locator('.preview .md-math[data-math-line="1"]').waitFor()
   assert.ok(await code.evaluate(el => el.isConnected && el.dataset.sourceLine === '5'))
+})
+
+test('P2-04 500-image ZIP memory and byte fidelity', {skip: !process.env.MEASURE_ZIP}, async t => {
+  const jpg = readFileSync('../../hybrid_auto/images/figure-1.jpg')
+  const image = { mime:'image/jpeg', b64:jpg.toString('base64') }
+  const paths = Array.from({length:500}, (_,i)=>'images/'+i+'.jpg')
+  const source = '$x$\n\n'+paths.map(p=>'![]('+p+')').join('\n\n')
+  const {page} = await openPaper(t, source, new Map(paths.map(p=>[p,image])))
+  await page.evaluate(image => {
+    const host = window.hostCall
+    window.hostCall = async (m,...args) => {
+      if (m==='LoadImageForSrc') return image
+      if (m==='SaveZipExport') {
+        if (args.length===3) { window.archive=args[1]; return args[0] }
+        const [,chunk,,id,index,total]=args
+        window.parts ??= []
+        if (!id || index!==window.parts.length || chunk.length>1048576) throw Error('invalid chunk')
+        window.parts.push(chunk)
+        if (window.parts.length===total) { window.archive=window.parts; return args[0] }
+        return 'next'
+      }
+      return host(m,...args)
+    }
+  }, image)
+  await page.getByRole('button',{name:'更多',exact:true}).click()
+  const button = page.getByRole('button',{name:'打包 ZIP',exact:true})
+  await button.waitFor()
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('HeapProfiler.collectGarbage')
+  let peak=0
+  const sample=async()=>{
+    const h=await cdp.send('Runtime.getHeapUsage')
+    peak=Math.max(peak,(h.usedSize+h.backingStorageSize)/1048576)
+  }
+  await sample()
+  const start=Date.now()
+  const timer=setInterval(sample,8)
+  try {
+    await button.evaluate(b=>b.click())
+    await page.waitForFunction(()=>!!window.archive,null,{timeout:30000})
+    await sample()
+  } finally { clearInterval(timer) }
+  console.log('ZIP ms, peak MiB',Date.now()-start,peak)
+  const data=await page.evaluate(()=>window.archive)
+  const files=unzipSync(Buffer.from(Array.isArray(data)?data.join(''):data,'base64'))
+  assert.equal(Object.keys(files).length,501)
+  for(const path of paths) assert.ok(jpg.equals(files[path]),path)
+  assert.equal(strFromU8(files['paper.md']),source)
 })

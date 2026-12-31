@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { createDocumentSession, documentKey, useDocumentSessions, type DocumentSession } from './lib/document-session'
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, shallowRef } from 'vue'
 import { renderMarkdownDocument, extractImageRoot, extractOutline, type RenderedMarkdown } from './lib/markdown'
 import { resolveRelativeMdLink } from './lib/rel-link'
@@ -15,6 +16,7 @@ import {
   GetStartupFile,
   RemoveRecent,
   SetDirty,
+  SetWorkspaceDocuments,
   SetTitle,
   ConfirmExit,
   CheckForUpdate,
@@ -89,7 +91,12 @@ import {
   type FileConflictKind,
 } from './lib/file-safety'
 import { baseName, selectDisplayName } from './lib/paths'
-import { decideDraftTarget, draftFilePath } from './lib/draft-binding'
+import { compareLines, locate, type Place } from './lib/workspace-tools'
+import WorkspacePane from './components/WorkspacePane.vue'
+import { readSession, sameFile, sessionKey, tabName } from './lib/workspace'
+import type { WorkspaceEntry } from './lib/bridge.types'
+import WorkspaceAccess from './components/WorkspaceAccess.vue'
+import { decideDraftTarget } from './lib/draft-binding'
 import {
   registerBridgeEvents,
   createStartupReadyGate,
@@ -121,7 +128,6 @@ import {
   moveReadingPosition,
   parseReadingPositions,
   pickAnchorIndex,
-  positionKey,
   putReadingPosition,
   serializeReadingPositions,
   type ReadingAnchor,
@@ -158,6 +164,7 @@ import { searchTextsAsync } from './lib/search-async'
 import {
   applyPreviewHighlights,
   clearPreviewHighlights,
+  highlightGroups,
   collectPreviewBlocks,
   findPreviewMatches,
   mapBlockMatchResults,
@@ -166,17 +173,16 @@ import {
   type PreviewSearchOutcome,
 } from './lib/preview-search'
 
-const source = ref('')
-const filePath = ref('')
-const fileEnc = ref('utf-8')
-const fileNewline = ref('lf')
-// SAF read-only state and provider display name (Android). On desktop both stay
-// false / '' unless a binding supplies them, so shared behaviour is unchanged.
-const readonly = ref(false)
-const currentName = ref('')
-const imageRoot = ref<string | null>(null)
+const { active, field, activate } = useDocumentSessions()
+const source = field('source')
+const filePath = field('filePath')
+const fileEnc = field('fileEnc')
+const fileNewline = field('fileNewline')
+const readonly = field('readonly')
+const currentName = field('currentName')
+const imageRoot = field('imageRoot')
 const status = ref('')
-const dirty = ref(false)
+const dirty = field('dirty')
 const recents = ref<RecentEntryLike[]>([])
 const previewEl = ref<HTMLElement | null>(null)
 const editorHost = ref<HTMLElement | null>(null)
@@ -227,14 +233,13 @@ const stats = ref({ words: 0, chars: 0 })
 const conflictVisible = ref(false)
 const conflictInfo = ref<{ kind: FileConflictKind; message: string; path: string; expected?: string; utf8: boolean } | null>(null)
 const autoBackup = ref(parseAutoBackup(localStorage.getItem(AUTO_BACKUP_STORAGE_KEY)))
+const workspaceVisible = ref(false)
 const backupSettingsVisible = ref(false)
 const backupList = ref<BackupInfoLike[]>([])
 const backupListLoading = ref(false)
 const backupSettingsError = ref('')
 const restoringBackupId = ref('')
-// Raw on-disk SHA-256 captured on open / refreshed after save. Empty means
-// unknown (e.g. an older/mock host); deletion is still detectable.
-let baselineSha = ''
+let openRequest = 0
 let documentSession = 0
 let retryUtf8 = false
 
@@ -379,6 +384,15 @@ function resolveExportFailures(cont: boolean) {
   resolve(cont)
 }
 
+function decodeZipImage(encoded: string) {
+  const decode = (Uint8Array as typeof Uint8Array & {fromBase64?: (s: string) => Uint8Array<ArrayBuffer>}).fromBase64
+  if (decode) return decode(encoded)
+  const binary = atob(encoded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
 async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string, Uint8Array>) {
   const doc = await loadExportTools()
   const rendered = renderMarkdownDocument(snap.source)
@@ -439,8 +453,10 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
         return null
       }
       let dataUrl = ''
-      let mediaBytes: Uint8Array | undefined
-      if (res?.b64) {
+      let mediaBytes: Uint8Array<ArrayBuffer> | undefined
+      if (zipImages && res?.b64 && res.mime?.startsWith('image/')) {
+        mediaBytes = decodeZipImage(res.b64)
+      } else if (res?.b64) {
         const mime = res.mime && /^image\//i.test(res.mime) ? res.mime : 'application/octet-stream'
         dataUrl = `data:${mime};base64,${res.b64}`
       } else if (res?.url && /^data:image\//i.test(res.url)) {
@@ -453,12 +469,22 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
         const buf = await resp.arrayBuffer()
         if (zipImages) mediaBytes = new Uint8Array(buf)
         const mime = res.mime && /^image\//i.test(res.mime) ? res.mime : 'image/png'
-        dataUrl = `data:${mime};base64,${arrayBufferToBase64(buf)}`
+        if (!zipImages) dataUrl = `data:${mime};base64,${arrayBufferToBase64(buf)}`
       } else if (res?.url && /^https?:/i.test(res.url)) {
         fail(src, 'remote', '远程图片（离线导出不下载）')
         continue
       } else {
         throw new Error('image-load-failed: empty image result')
+      }
+      if (entry && zipImages && mediaBytes) {
+        const url = URL.createObjectURL(new Blob([mediaBytes], { type: res.mime || 'image/png' }))
+        try {
+          if (await verifyDataImage(url)) zipImages.set(entry, mediaBytes)
+          else fail(src, 'decode', '图片无法解码')
+        } finally {
+          URL.revokeObjectURL(url)
+        }
+        continue
       }
       if (!/^data:image\//i.test(dataUrl)) {
         fail(src, 'unsupported', '不支持的图片格式')
@@ -469,15 +495,8 @@ async function prepareExportContent(snap: ExportSnapshot, zipImages?: Map<string
         continue
       }
       if (entry && zipImages) {
-        if (mediaBytes) {
-          zipImages.set(entry, mediaBytes)
-          continue
-        }
         const encoded = dataUrl.split(',', 2)[1]
-        const binary = atob(encoded)
-        const bytes = new Uint8Array(binary.length)
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-        zipImages.set(entry, bytes)
+        zipImages.set(entry, decodeZipImage(encoded))
       } else inline(src, dataUrl)
     } catch (e: unknown) {
       const info = doc.classifyExportImageFailure(errorMessage(e))
@@ -524,9 +543,13 @@ async function startZipExport() {
     }
     const text = snap.newline === 'crlf' ? snap.source.replace(/\r?\n/g, '\r\n') : snap.source
     const bytes = prep.doc.packDocument(prep.title + '.md', text, images)
-    images.clear() // The archive now owns a copy. Release the inputs before Base64 encoding.
+    images.clear()
     const name = prep.title + '.zip'
-    const dest = await SaveZipExport(name, arrayBufferToBase64(bytes), snap.path)
+    const dest = await SaveZipExport(name, bytes, snap.path, async part => {
+      const encoded = await prep.doc.archiveBase64(part)
+      if (snap.generation !== imageGeneration) throw Error('文档已切换，已取消导出')
+      return encoded
+    })
     status.value = dest ? '已导出 ZIP：' + name : '已取消导出'
   } catch (e) {
     status.value = '打包失败：' + errorMessage(e)
@@ -641,7 +664,7 @@ async function recoverLatestDraft() {
     for (const d of drafts) {
       try {
         const content = await LoadDraft(d.key)
-        if (!content) continue
+        if (typeof content !== 'string') continue
         items.push({
           key: d.key,
           content,
@@ -669,7 +692,7 @@ async function draftDisplayName(key: string): Promise<string> {
   for (const entry of recents.value) {
     if ((await sha1Hex(entry.id)) === key) return entry.name
   }
-  return '未知文档'
+  return '未命名或已移动文档 · ' + key.slice(0, 6)
 }
 
 async function confirmRecoverDraft() {
@@ -686,29 +709,40 @@ async function confirmRecoverDraft() {
   // the open document. An unbound draft clears filePath: otherwise it would
   // inherit the startup-restored recents[0] and saving would overwrite that
   // file with the draft's content (review M2/D4 data-loss guard).
+  const session = documentSession
   const target = decideDraftTarget({
     draftKey: info.key,
     currentDraftKey: await draftKey(filePath.value),
     currentFilePath: filePath.value,
   })
-  loadingFile = true
-  const targetPath = draftFilePath(target)
-  prepareReadingPositionFor(targetPath)
-  filePath.value = targetPath
-  if (target.kind === 'untitled') {
-    currentName.value = ''
-    readonly.value = false
-    // A fresh unnamed document uses the editor's canonical encoding/newline.
-    fileEnc.value = 'utf-8'
-    fileNewline.value = 'lf'
-    baselineSha = ''
+  if (session !== documentSession) {
+    releaseStartupHold()
+    return
   }
+  const originalDigest = await recoveredBaseline(info.key, info.content)
+  if (session !== documentSession || dirty.value) { releaseStartupHold(); return }
+  if (multi.value) {
+    let recovered: DocumentSession | undefined
+    for (const doc of tabs.value) {
+      if (doc.filePath && await draftKey(doc.filePath) === info.key) { recovered = doc; break }
+    }
+    if (session !== documentSession || dirty.value || recovered?.dirty) { releaseStartupHold(); return }
+    if (!recovered) {
+      recovered = createDocumentSession(undefined, info.key)
+      tabs.value = [...tabs.value.filter(d => d.filePath || d.dirty), recovered]
+    }
+    activateDocument(recovered)
+    if (recovered.mode) viewMode.value = isPhone.value ? coerceViewModeForPhone(recovered.mode) : recovered.mode
+  } else if (target.kind === 'untitled') activateDocument(createDocumentSession(undefined, info.key))
+  else activateDocument(active.value)
+  loadingFile = true
+  if (filePath.value) active.value.recoveredFrom = originalDigest
   loadEditorDocument(info.content)
   // The recovered edits stay dirty so a follow-up autosave re-persists them
-  // under the bound key (or 'untitled').
+  // under the original key, even for an unbound recovery.
   markDirty()
   renderDocument()
-  setTimeout(() => { loadingFile = false }, 0)
+  void nextTick(() => { loadingFile = false })
   status.value = '已恢复未保存的草稿'
   releaseStartupHold()
 }
@@ -725,7 +759,7 @@ async function discardSelectedDraft() {
   const info = selectedDraft.value
   if (!info) return
   try {
-    await ClearDraft(info.key)
+    await removeDraft(info.key)
   } catch (e: unknown) {
     status.value = '放弃草稿失败：' + errorMessage(e)
     return
@@ -744,21 +778,18 @@ async function discardSelectedDraft() {
   releaseStartupHold()
 }
 
-// Autosave drafts (todo 10): ≤30s throttle while dirty + ≥30s idle final flush.
-const AUTOSAVE_INTERVAL_MS = 30_000
+// Leave headroom for the native write within the 2 s idle / 5 s continuous budgets.
+const DRAFT_IDLE_MS = 1000
+const DRAFT_INTERVAL_MS = 4000
+const draftError = ref('')
 let draftSaveTimer: ReturnType<typeof setTimeout> | null = null
 let draftIdleTimer: ReturnType<typeof setTimeout> | null = null
-let draftSnapshot: { path: string; content: string } | null = null
-let draftLastWriteAt = 0
-let draftInFlight = false
-let draftFlushPending = false
-let draftSaveFailed = false // one silent failure stops retrying until next dirty cycle
-// Bumped on every abandon (switch/exit/reload/save) so an ALREADY-IN-FLIGHT
-// SaveDraft can detect that its target draft was cleared while it was awaiting
-// the bridge — and delete the file its write just recreated (ORACLE-M3).
+let draftSnapshot: { owner: DocumentSession; path: string; content: string } | null = null
+let draftInFlight: Promise<void> | null = null
 let draftAbandonToken = 0
+let clearingDraft = Promise.resolve()
 // Outline collapse (todo 7): folding LEVEL N hides every same-level sub-tree.
-const collapsedLevels = ref<Set<number>>(new Set())
+const collapsedLevels = field('folds')
 // Reading progress (todo 7): 0..100, shown in preview/split modes.
 const progressPct = ref(0)
 // Per-document reading positions (v0.3.1): line anchor + fraction persisted in
@@ -766,7 +797,6 @@ const progressPct = ref(0)
 let readingPositions: ReadingPositionMap = parseReadingPositions(
   localStorage.getItem(READING_POSITIONS_STORAGE_KEY),
 )
-let readingAnchor: ReadingAnchor | null = null
 let readingSaveTimer: ReturnType<typeof setTimeout> | null = null
 let pendingAnchorRestore: ReadingAnchor | null = null
 let pendingScrollReset = false
@@ -939,6 +969,7 @@ function overlayBlocksChromeHide(): boolean {
   return Boolean(
     menu.value ||
       readingSettingsVisible.value ||
+      workspaceVisible.value ||
       backupSettingsVisible.value ||
       conflictVisible.value ||
       draftRecoverVisible.value ||
@@ -954,7 +985,7 @@ async function enterImmersive() {
   if (immersive.value) return
   closeMenu()
   flushCurrentReadingPosition()
-  const anchor = readingAnchor
+  const anchor = active.value.anchor
   preImmersive = { viewMode: viewMode.value, outlineVisible: outlineVisible.value }
   immersive.value = true
   chromeVisible.value = false
@@ -971,7 +1002,7 @@ async function enterImmersive() {
   if (pv) {
     if (pendingAnchorRestore) {
       restoreReadingAnchor(pv, pendingAnchorRestore)
-      readingAnchor = pendingAnchorRestore
+      active.value.anchor = pendingAnchorRestore
       pendingAnchorRestore = null
     } else if (anchor) {
       restoreReadingAnchor(pv, anchor)
@@ -982,7 +1013,7 @@ async function enterImmersive() {
 async function exitImmersive() {
   if (!immersive.value) return
   flushCurrentReadingPosition()
-  const anchor = readingAnchor
+  const anchor = active.value.anchor
   const prev = preImmersive
   preImmersive = null
   immersive.value = false
@@ -1081,7 +1112,7 @@ watch(viewMode, (v) => {
   if (v !== 'edit') nextTick(() => {
     const pv = previewEl.value
     if (!pv) return
-    if (readingAnchor) restoreReadingAnchor(pv, readingAnchor)
+    if (active.value.anchor) restoreReadingAnchor(pv, active.value.anchor)
     else if (v === 'preview') rememberReadingPosition(pv)
     syncPreviewMetrics()
   })
@@ -1154,8 +1185,176 @@ function openFromToolbar(event: Event) {
   else open()
 }
 
-const saving = ref(false)
+const saving = field('saving')
 const saveError = ref('')
+const multi = ref(localStorage.getItem('mdview.multi') === '1')
+const restoreSession = ref(localStorage.getItem('mdview.restore') !== '0')
+const tabs = shallowRef<DocumentSession[]>([active.value])
+const paneOpen = ref(false)
+const quickOpen = ref(false)
+const pane = ref<InstanceType<typeof WorkspacePane>>()
+const closePrompt = ref(false)
+const missingTabs = ref<string[]>([])
+const outlineQuery = ref('')
+const anyDirty = computed(() => dirty.value || (multi.value && tabs.value.some(d => d.dirty)))
+let restoring = true
+
+function rememberWorkspace() {
+  if (restoring) return
+  try {
+    localStorage.setItem('mdview.multi', multi.value ? '1' : '0')
+    localStorage.setItem('mdview.restore', restoreSession.value ? '1' : '0')
+    if (!multi.value || !restoreSession.value) {
+      localStorage.removeItem(sessionKey)
+      return
+    }
+    const documents = tabs.value.filter(d => d.filePath).map(d => ({
+      path: d.filePath, mode: d === active.value && !immersive.value ? viewMode.value : d.mode,
+      folds: [...d.folds],
+    }))
+    localStorage.setItem(sessionKey, JSON.stringify({ current: filePath.value, documents }))
+  } catch { status.value = '无法保存工作区状态' }
+}
+watch([multi, restoreSession, tabs, filePath, viewMode, collapsedLevels], rememberWorkspace)
+// Serialize host changes so a slow call cannot leave the wrong document watched.
+let nativeSwitch = Promise.resolve()
+watch([multi, tabs, active, filePath], ([enabled], [wasEnabled]) => {
+  if (!enabled && !wasEnabled) return
+  const doc = active.value
+  const paths = enabled ? tabs.value.map(d => d.filePath).filter(Boolean) : []
+  nativeSwitch = nativeSwitch.then(async () => {
+    if (doc !== active.value) return
+    await SetWorkspaceDocuments(doc.filePath, doc.baseline, paths)
+  }).catch(() => { if (doc === active.value) status.value = '文档监听切换失败，保存时将重新检查文件' })
+})
+watch(anyDirty, value => { void SetDirty(value).catch(() => {}) })
+watch(isPhone, () => { paneOpen.value = false })
+watch(active, () => {
+  nextTick(() => document.querySelector('.doc-tab.current')?.scrollIntoView({ block:'nearest', inline:'nearest' }))
+})
+function showWorkspace() {
+  closeMenu()
+  if (!multi.value) tabs.value = [active.value]
+  multi.value = true
+  paneOpen.value = true
+}
+function leaveWorkspace() {
+  if (tabs.value.length > 1) {
+    status.value = '请先关闭其余文档，再返回单文档模式'
+    return
+  }
+  openRequest++ // Invalidate requests that bypassed the single-document discard prompt.
+  multi.value = paneOpen.value = quickOpen.value = false
+  missingTabs.value = []
+}
+function quickFind() {
+  if (!multi.value) showWorkspace()
+  quickOpen.value = true
+}
+function workspaceFolder(root: string, items: WorkspaceEntry[]) {
+  showWorkspace()
+  nextTick(() => pane.value?.replaceRoot(root, items))
+}
+
+async function flushBeforeSwitch() {
+  if (saving.value || editorView?.composing) {
+    status.value = '请先完成输入或等待保存'
+    return false
+  }
+  if (dirty.value) {
+    await writeDraftSnapshot()
+    if (draftSnapshot || draftInFlight || saving.value || editorView?.composing) {
+      status.value = '草稿尚未写入，请稍后重试'
+      return false
+    }
+  }
+  return true
+}
+
+function displayTab(doc: DocumentSession) {
+  loadingFile = true
+  const state = doc.editor
+  activateDocument(doc)
+  if (doc.mode) viewMode.value = isPhone.value ? coerceViewModeForPhone(doc.mode) : doc.mode
+  loadEditorDocument(doc.source, state)
+  renderDocument()
+  updateTitle()
+  status.value = doc.dirty ? '未保存' : ''
+  if (isPhone.value) paneOpen.value = false
+  nextTick(() => {
+    if (active.value !== doc) return
+    loadingFile = false
+    if (editorView && viewMode.value !== 'preview') editorView.scrollDOM.scrollTop = doc.editorTop
+  })
+}
+
+async function switchTab(doc: DocumentSession) {
+  const request = ++openRequest
+  if (doc === active.value) {
+    if (isPhone.value) paneOpen.value = false
+    return true
+  }
+  if (!await flushBeforeSwitch() || request !== openRequest || !tabs.value.includes(doc)) return false
+  displayTab(doc)
+  return true
+}
+
+function addTab(doc: DocumentSession) {
+  const keep = tabs.value.filter(t => t.filePath || t.dirty || t.source)
+  tabs.value = [...keep, doc]
+  displayTab(doc)
+}
+
+async function closeTab(doc: DocumentSession) {
+  if (doc.saving || !tabs.value.includes(doc) || (doc === active.value && editorView?.composing)) return
+  if (doc.dirty) {
+    if (await switchTab(doc)) closePrompt.value = true
+    return
+  }
+  const index = tabs.value.indexOf(doc)
+  const remaining = tabs.value.filter(d => d !== doc)
+  if (!remaining.length) remaining.push(createDocumentSession())
+  tabs.value = remaining
+  if (doc === active.value) displayTab(remaining[Math.min(index, remaining.length - 1)])
+}
+async function finishClose(discard: boolean) {
+  closePrompt.value = false
+  const doc = active.value
+  if (discard) {
+    abandonDraftFor(doc.filePath)
+    markClean()
+  } else await save()
+  if (active.value === doc && !doc.dirty) await closeTab(doc)
+}
+
+async function restoreTabs(startup: string) {
+  const saved = readSession()
+  if (!saved) return false
+  const loaded = new Map<string,DocumentSession>()
+  const session = documentSession
+  const preferred = startup || saved.current
+  const ordered = [...saved.documents].sort((a,b) => Number(sameFile(a.path, preferred)) - Number(sameFile(b.path, preferred)))
+  // SAF evicts recents while opening files. Pin the entire restore set first.
+  await SetWorkspaceDocuments('', '', saved.documents.map(item => item.path)).catch(() => {})
+  if (documentSession !== session || dirty.value || !multi.value) return true
+  for (const item of ordered) {
+    try {
+      const file = await ReadFileAt(item.path)
+      if (!file?.path || !sameFile(file.path, item.path)) throw Error('unavailable')
+      const doc = createDocumentSession(file)
+      doc.mode = item.mode
+      doc.folds = new Set(item.folds)
+      loaded.set(item.path, doc)
+    } catch { missingTabs.value.push(baseName(item.path)) }
+    if (documentSession !== session || dirty.value || !multi.value) return true
+  }
+  if (!loaded.size) await SetWorkspaceDocuments('', '', []).catch(() => {})
+  if (loaded.size) {
+    tabs.value = saved.documents.flatMap(item => loaded.get(item.path) || [])
+    displayTab(tabs.value.find(d => sameFile(d.filePath, preferred)) || tabs.value[0])
+  }
+  return !startup || tabs.value.some(d => sameFile(d.filePath, startup))
+}
 const retryAs = ref(false)
 const fileSuffix = computed(() => displayPath.value.match(/\.[^./]{1,10}$/)?.[0] || '')
 const saveLabel = computed(() => saving.value ? '保存中…' : dirty.value ? '未保存' : filePath.value ? '已保存' : '')
@@ -1264,9 +1463,13 @@ function applySplitPreviewHighlights(seq = searchSeq) {
   if (pendingSourceSeq === seq) return
   const root = previewEl.value
   if (!root) return
-  clearPreviewHighlights(root)
   if (!findVisible.value || !findText.value || viewMode.value !== 'split') return
   const opts = currentSearchOptions()
+  if (groupedParagraphs && !opts.regex) {
+    highlightGroups(root, findText.value, opts)
+    return
+  }
+  clearPreviewHighlights(root)
   const blocks = collectPreviewBlocks(root)
   if (!opts.regex) {
     const outcome = findPreviewMatches(blocks, findText.value, opts)
@@ -1297,7 +1500,7 @@ function finishSourceSearch(matches: TextMatch[], error: string, capped: boolean
   }
   if (editorView) setEditorSearchMarks(editorView, matches, matchIndex.value)
   if (viewMode.value === 'split' && !previewStale) applySplitPreviewHighlights()
-  else clearPreviewHighlights(previewEl.value)
+  else if (viewMode.value !== 'split') clearPreviewHighlights(previewEl.value)
   if (matches.length && !editorView?.hasFocus && viewMode.value !== 'preview') gotoMatch(matchIndex.value)
 }
 
@@ -1348,7 +1551,6 @@ async function recomputeSearch(resetIndex = false) {
     finishPreviewSearch(outcome, resetIndex)
     return
   }
-  clearPreviewHighlights(previewEl.value)
   const text = source.value
   if (!opts.regex) {
     const out = findMatchesInText(text, query, opts)
@@ -1522,24 +1724,18 @@ function markDirty() {
   dirty.value = true
   SetDirty(true).catch(() => {})
   updateTitle()
-  if (wasClean) draftSaveFailed = false // fresh edit session: retry drafts again
   scheduleDraftSave()
 }
 
 function markClean() {
   dirty.value = false
-  SetDirty(false).catch(() => {})
+  SetDirty(anyDirty.value).catch(() => {})
   updateTitle()
 }
 
-// ---- autosave drafts (todo 10) ----
-// Never write on the keystroke hot path: a throttled timer (≤30s while dirty)
-// plus an idle flush (≥30s after editing stops). Each scheduling round captures
-// a {path, content} snapshot; the write only lands after a triple check so a
-// stale timer can't resurrect abandoned content.
-
-async function draftKey(path: string): Promise<string> {
-  return path ? sha1Hex(path) : 'untitled'
+// Legacy 'untitled' remains valid for recovery. New unnamed documents have unique keys.
+async function draftKey(path: string, owner = active.value): Promise<string> {
+  return path ? sha1Hex(path) : owner.unnamed
 }
 
 async function sha1Hex(s: string): Promise<string> {
@@ -1550,92 +1746,97 @@ async function sha1Hex(s: string): Promise<string> {
     .join('')
 }
 
+function cancelDraftTimers() {
+  if (draftIdleTimer) clearTimeout(draftIdleTimer)
+  if (draftSaveTimer) clearTimeout(draftSaveTimer)
+  draftIdleTimer = draftSaveTimer = null
+}
+
 function scheduleDraftSave() {
   if (!dirty.value) return
-  // Refresh the snapshot on every edit so the guarded write always sees the
-  // newest content; timers only — never disk IO on the keystroke hot path.
-  draftSnapshot = { path: filePath.value, content: source.value }
-  // Final flush: fires once, 30s after the LAST edit.
+  draftSnapshot = { owner: active.value, path: filePath.value, content: source.value }
   if (draftIdleTimer) clearTimeout(draftIdleTimer)
-  draftIdleTimer = setTimeout(() => {
-    draftIdleTimer = null
-    void writeDraftSnapshot()
-  }, AUTOSAVE_INTERVAL_MS)
-  // Throttle: while editing keeps going, write at most every 30s.
-  // Reserve the first throttled write for committed text, not the IME preedit.
-  if (draftSaveTimer || editorView?.composing) return
-  const due = draftLastWriteAt + AUTOSAVE_INTERVAL_MS - Date.now()
-  draftSaveTimer = setTimeout(() => {
+  draftIdleTimer = setTimeout(writeDraftSnapshot, DRAFT_IDLE_MS)
+  // Keep the deadline from the first edit even when every idle timer is reset.
+  draftSaveTimer ??= setTimeout(() => {
     draftSaveTimer = null
     void writeDraftSnapshot()
-  }, Math.max(0, due))
+  }, DRAFT_INTERVAL_MS)
 }
 
 async function writeDraftSnapshot() {
   const snap = draftSnapshot
-  if (!snap) return
-  // Triple guard (ORACLE-M3): same path, still dirty, content unchanged.
-  // The dirty check blocks reloadFromDisk's same-path stale save; the content
-  // check blocks a timer from a superseded editing session.
-  const shouldWrite =
-    filePath.value === snap.path && dirty.value === true && snap.content === source.value
-  if (!shouldWrite) return
-  if (draftSaveFailed) return
+  if (!snap || !dirty.value || snap.owner !== active.value || snap.path !== filePath.value ||
+      snap.content !== source.value || editorView?.composing) return
+  cancelDraftTimers()
   if (draftInFlight) {
-    draftFlushPending = true
+    await draftInFlight
+    if (draftSnapshot && (draftSnapshot !== snap || !draftError.value)) await writeDraftSnapshot()
     return
   }
-  draftInFlight = true
-  // Open the throttle window at write START so keystrokes landing during the
-  // async SaveDraft schedule the next write at +30s instead of immediately
-  // hitting the in-flight guard and stalling the cadence.
-  draftLastWriteAt = Date.now()
-  const myToken = draftAbandonToken
+  draftInFlight = persistDraft(snap)
   try {
-    await SaveDraft(await draftKey(snap.path), snap.content)
-    if (myToken !== draftAbandonToken) {
-      // The draft was abandoned while the write was in flight: delete the
-      // file this write just recreated so abandoned content cannot resurrect.
-      await ClearDraft(await draftKey(snap.path)).catch(() => {})
-      return
-    }
-  } catch {
-    // Silent once; stop retrying this session until the doc goes clean→dirty.
-    if (myToken === draftAbandonToken) draftSaveFailed = true
+    await draftInFlight
   } finally {
-    draftInFlight = false
-    // A visibility flush can arrive while the bridge is saving an older snapshot.
-    if (draftFlushPending && draftSnapshot !== snap) void writeDraftSnapshot()
-    draftFlushPending = false
+    draftInFlight = null
   }
 }
 
-// Abandoning content on `path`: clear the stored draft AND cancel this key's
-// pending timers / in-flight write so a late SaveDraft can't recreate it
-// (ORACLE-M3: ClearDraft-then-inflight-WriteBack resurrection).
+// Pair the disk baseline with the exact draft. A crash between the two writes
+// or a legacy snapshot leaves the baseline unknown and requires confirmation.
+async function recoveredBaseline(key: string, text: string): Promise<string> {
+  try {
+    const record = JSON.parse(localStorage.getItem('mdview.draftBase.' + key) || 'null')
+    if (typeof record?.baseline === 'string' && record.content === await sha1Hex(text)) return record.baseline
+  } catch { /* Missing storage cannot establish a baseline. */ }
+  return ''
+}
+
+async function removeDraft(key: string) {
+  await ClearDraft(key)
+  try { localStorage.removeItem('mdview.draftBase.' + key) } catch { /* unavailable */ }
+}
+
+async function persistDraft(snap: NonNullable<typeof draftSnapshot>) {
+  const token = draftAbandonToken
+  try {
+    const key = await draftKey(snap.path, snap.owner)
+    await clearingDraft
+    if (token !== draftAbandonToken) return
+    const baseline = snap.owner.recoveredFrom ?? snap.owner.baseline
+    const content = snap.path ? await sha1Hex(snap.content) : ''
+    if (token !== draftAbandonToken) return
+    if (snap.path) {
+      try { localStorage.removeItem('mdview.draftBase.' + key) } catch { /* unavailable */ }
+    }
+    await SaveDraft(key, snap.content)
+    if (snap.path && token === draftAbandonToken) {
+      try { localStorage.setItem('mdview.draftBase.' + key, JSON.stringify({baseline, content})) } catch { /* require confirmation */ }
+    }
+    if (token !== draftAbandonToken) {
+      // The native save may finish after a discard. No later draft starts before this cleanup.
+      await removeDraft(key)
+      return
+    }
+    draftError.value = ''
+    if (draftSnapshot === snap) draftSnapshot = null
+  } catch {
+    if (token === draftAbandonToken) draftError.value = '草稿写入失败，最新修改可能无法恢复'
+  }
+}
+
 function abandonDraftFor(path: string) {
-  // Bump FIRST: any in-flight write that started before this abandon will see
-  // a token mismatch when it resolves and clean up after itself.
   draftAbandonToken++
-  draftLastWriteAt = 0
-  if (draftSaveTimer) {
-    clearTimeout(draftSaveTimer)
-    draftSaveTimer = null
-  }
-  if (draftIdleTimer) {
-    clearTimeout(draftIdleTimer)
-    draftIdleTimer = null
-  }
-  // The pending snapshot belongs to the abandoned session; drop it.
+  cancelDraftTimers()
   draftSnapshot = null
-  const key = path ? sha1Hex(path) : Promise.resolve('untitled')
-  key
-    .then((k) => ClearDraft(k))
-    .catch(() => {})
+  draftError.value = ''
+  const key = draftKey(path)
+  clearingDraft = clearingDraft.then(async () => removeDraft(await key)).catch(() => {})
 }
 
 function editorState(text: string) {
-  return createMarkdownState(text, theme.value === 'dark', (t) => { source.value = t })
+  const owner = active.value
+  return createMarkdownState(text, theme.value === 'dark', (t) => { owner.source = t })
 }
 
 // Relative images are bound to both the document location and the YAML root.
@@ -1651,8 +1852,20 @@ function resetDocumentImages(root: string | null) {
   pendingPreviewFullReplace = true
 }
 
-function loadEditorDocument(text: string) {
+function loadEditorDocument(text: string, cached: DocumentSession['editor'] = null) {
   documentSession++
+  outlineQuery.value = ''
+  closePrompt.value = false
+  openRequest++
+  resetPreviewPipeline()
+  fileChangedVisible.value = false
+  saveAsUtf8ConfirmVisible.value = false
+  backupSettingsVisible.value = false
+  backupList.value = []
+  backupListLoading.value = false
+  restoringBackupId.value = ''
+  conflictVisible.value = false
+  conflictInfo.value = null
   resetDocumentImages(extractImageRoot(text))
   closeFind()
   closeMathViewer()
@@ -1661,8 +1874,13 @@ function loadEditorDocument(text: string) {
   status.value = ''
   closeMenu()
   // A fresh state clears undo AND redo, even for files with identical contents.
-  const state = editorState(text)
+  const state = cached || editorState(text)
+  active.value.editor = state
   editorView?.setState(state)
+  if (cached && editorView) {
+    clearEditorSearchMarks(editorView)
+    setEditorHighlight(editorView, theme.value === 'dark')
+  }
   // Use CodeMirror's LF offsets for find and stats. SaveFile restores fileNewline.
   source.value = state.doc.toString()
 }
@@ -1671,43 +1889,96 @@ function applyLoaded(r: OpenResultLike) {
   // Discard the previous draft only after the picker and read succeeded.
   if (dirty.value) abandonDraftFor(filePath.value)
   loadingFile = true
-  prepareReadingPositionFor(r.path)
-  filePath.value = r.path
+  const replacement = createDocumentSession(r)
+  if (multi.value) tabs.value = tabs.value.map(d => d === active.value ? replacement : d)
+  activateDocument(replacement)
   loadEditorDocument(r.content)
-  fileEnc.value = r.encoding || 'utf-8'
-  fileNewline.value = r.newline || 'lf'
-  // SAF-derived state (Android): a document whose provider reports no
-  // FLAG_SUPPORTS_WRITE is read-only (save() routes to saveAs()), and the
-  // provider DISPLAY_NAME feeds the toolbar / save-as default. Desktop leaves
-  // both at their defaults (false / '').
-  readonly.value = r.readonly === true
-  currentName.value = r.name || ''
-  baselineSha = r.sha256 || ''
-  conflictVisible.value = false
-  conflictInfo.value = null
   markClean()
   refreshRecents()
   renderDocument()
-  setTimeout(() => { loadingFile = false }, 0)
+  void nextTick(() => { loadingFile = false })
 }
 
-async function loadPath(path: string): Promise<boolean> {
+function readErrorMessage(error: unknown) {
+  return /permission denial|permission denied|securityexception/i.test(String(error))
+    ? '无法读取文件，请重新授权或另存为'
+    : String(error)
+}
+
+async function openDocument(read: () => Promise<OpenResultLike>, reload = false): Promise<boolean> {
+  const request = ++openRequest
+  const text = source.value
+  const path = filePath.value
+  const wasDirty = dirty.value
   try {
-    applyLoaded(await ReadFileAt(path))
+    const file = await read()
+    if (!file?.path) throw Error('无法读取文件，请检查路径或文件夹授权')
+    if (request !== openRequest || path !== filePath.value) return false
+    if (text !== source.value || (!wasDirty && dirty.value)) {
+      status.value = '文档已编辑，请重新打开目标文件'
+      return false
+    }
+    if (multi.value && !reload) {
+      const existing = tabs.value.find(d => sameFile(d.filePath, file.path))
+      if (existing) return switchTab(existing)
+      if (!await flushBeforeSwitch() || request !== openRequest) return false
+      // A recovered, unnamed copy may still own this path's native draft key.
+      if (tabs.value.some(d => !d.filePath && d.dirty)) {
+        const key = await draftKey(file.path)
+        const copy = tabs.value.find(d => !d.filePath && d.unnamed === key)
+        if (copy && copy.dirty) {
+          const newKey = createDocumentSession().unnamed
+          await SaveDraft(newKey, copy.source)
+          if (request !== openRequest || !tabs.value.includes(copy)) return false
+          copy.unnamed = newKey
+          await removeDraft(key)
+        }
+        if (request !== openRequest || !await flushBeforeSwitch() || request !== openRequest) return false
+      }
+      addTab(createDocumentSession(file))
+      void refreshRecents()
+    } else applyLoaded(file)
     return true
-  } catch (e: any) {
-    status.value = String(e)
+  } catch (e: unknown) {
+    if (request === openRequest && !/cancelled/i.test(String(e))) status.value = readErrorMessage(e)
     return false
   }
 }
 
-async function openFileDialog() {
-  try {
-    applyLoaded(await OpenFile())
-  } catch (e: any) {
-    // Dialog cancel is a normal user action, not an error.
-    if (!/cancelled/i.test(String(e))) status.value = String(e)
+function currentLine() {
+  if (viewMode.value === 'preview' && previewEl.value) return currentPreviewSourceLine(previewEl.value)
+  const state = editorView?.state
+  return state ? state.doc.lineAt(state.selection.main.head).number : 1
+}
+
+async function jumpToPlace(place: Place) {
+  if (!await loadPath(place.path)) return
+  await nextTick()
+  if (!sameFile(filePath.value, place.path) || !place.line) return
+  const line = place.anchor ? locate(place, source.value) : place.line
+  const view = editorView
+  if (!line || !view || line > view.state.doc.lines) {
+    status.value = '位置已失效或存在多个相同段落，请重新定位'
+    return
   }
+  const row = view.state.doc.line(line)
+  const offset = place.term ? row.text.toLowerCase().indexOf(place.term) : 0
+  if (offset<0 || (!place.anchor && place.context && !row.text.includes(place.context))) {
+    status.value = '内容已变化，请重新搜索'
+    return
+  }
+  scrollLockUntil = Date.now() + 100
+  const anchor = Math.min(row.to,row.from+offset)
+  view.dispatch({ selection:{anchor, head:Math.min(row.to, anchor+(place.term?.length||0))},
+    effects:EditorView.scrollIntoView(anchor,{y:'center'}) })
+  if (viewMode.value !== 'edit') scrollPreviewToLine(line)
+  status.value = '已定位到第 ' + line + ' 行'
+}
+
+function loadPath(path: string) {
+  const found = multi.value && tabs.value.find(d => sameFile(d.filePath, path))
+  if (found) return switchTab(found)
+  return openDocument(() => ReadFileAt(path))
 }
 
 // A document switch (recent dropdown, second-instance open-path, preview .md
@@ -1715,10 +1986,11 @@ async function openFileDialog() {
 // current doc is dirty we ask for confirmation and defer the switch; the startup
 // restore path and reloadFromDisk manage their own modals and skip this guard.
 function requestSwitch(action: () => void) {
-  if (!dirty.value) {
+  if (multi.value || !dirty.value) {
     action()
     return
   }
+  void writeDraftSnapshot()
   pendingSwitchAction.value = action
   switchConfirmVisible.value = true
 }
@@ -1737,23 +2009,29 @@ function cancelSwitch() {
 
 // Body of the mdview:open-text handler (todo 18): load the shared text as an
 // unnamed, dirty, writable document. Called only through requestSwitch.
-function applyOpenText(payload: OpenTextPayload) {
+async function applyOpenText(payload: OpenTextPayload) {
+  if (multi.value) {
+    if (!await flushBeforeSwitch()) return
+    const doc = createDocumentSession()
+    doc.source = payload.content
+    addTab(doc)
+    markDirty()
+    return
+  }
   if (dirty.value) abandonDraftFor(filePath.value)
   loadingFile = true
-  prepareReadingPositionFor(payload.filePath)
-  filePath.value = payload.filePath
-  currentName.value = ''
-  readonly.value = false
-  baselineSha = ''
+  activateDocument(createDocumentSession({
+    path: payload.filePath, content: payload.content, encoding: 'utf-8', newline: 'lf',
+  }))
   loadEditorDocument(payload.content)
   markDirty()
   renderDocument()
-  setTimeout(() => { loadingFile = false }, 0)
+  void nextTick(() => { loadingFile = false })
 }
 
 function open() {
   closeMenu()
-  requestSwitch(() => { void openFileDialog() })
+  requestSwitch(() => { void openDocument(OpenFile) })
 }
 
 function save() {
@@ -1776,22 +2054,28 @@ async function createPreOverwriteBackup(path: string) {
 
 async function writeDocument(asNew: boolean, utf8 = false, confirmed?: string) {
   if (saving.value) return
-  saving.value = true
+  const owner = active.value
+  owner.saving = true
   const session = documentSession
   const originalPath = filePath.value
   const current = () => session === documentSession && originalPath === filePath.value
   try {
     const path = asNew ? await PickSavePath(displayPath.value) : originalPath
     if (!path || !current()) return
+    if (multi.value && tabs.value.some(d => d !== owner && sameFile(path, d.filePath))) {
+      status.value = '目标文档已在其他标签打开，请选择其他文件'
+      return
+    }
     const text = source.value
     const encoding = utf8 ? 'utf-8' : fileEnc.value
     const newline = fileNewline.value
     let target
     try {
       const state = await GetFileState(path)
-      target = planSaveTarget(state, path === originalPath ? baselineSha : null, confirmed)
+      const base = owner.recoveredFrom ?? owner.baseline
+      target = planSaveTarget(state, sameFile(path, originalPath) ? base : null, confirmed)
     } catch (error) {
-      if (!current() || path !== originalPath) throw error
+      if (!current() || !sameFile(path, originalPath)) throw error
       conflictInfo.value = { kind: 'unreadable', message: describeReadError(errorMessage(error)), path, utf8 }
       conflictVisible.value = true
       return
@@ -1808,7 +2092,8 @@ async function writeDocument(asNew: boolean, utf8 = false, confirmed?: string) {
     const digest = await SaveFile(path, text, encoding, newline, expected)
     const result = saveCompletion(current(), digest, text, source.value)
     if (result === 'ignore') return
-    baselineSha = digest
+    active.value.baseline = digest
+    owner.recoveredFrom = null
     fileEnc.value = encoding
     saveError.value = ''
     status.value = ''
@@ -1826,7 +2111,7 @@ async function writeDocument(asNew: boolean, utf8 = false, confirmed?: string) {
       await handleUnmappableSave(e)
     }
   } finally {
-    saving.value = false
+    owner.saving = false
   }
 }
 
@@ -1835,7 +2120,7 @@ function finalizeSaveAs(p: string) {
   persistReadingPositionNow()
   if (oldPath !== p) {
     abandonDraftFor(oldPath)
-    readingPositions = moveReadingPosition(readingPositions, positionKey(oldPath), positionKey(p))
+    readingPositions = moveReadingPosition(readingPositions, documentKey(active.value), p)
     saveReadingPositions()
     filePath.value = p
     resetDocumentImages(extractImageRoot(source.value))
@@ -1881,7 +2166,7 @@ async function overwriteConflict() {
   const info = conflictInfo.value
   conflictVisible.value = false
   conflictInfo.value = null
-  if (info && info.path === filePath.value) await writeDocument(false, info.utf8, info.expected)
+  if (info && sameFile(info.path, filePath.value)) await writeDocument(false, info.utf8, info.expected)
 }
 
 function formatTimestamp(ms: number): string {
@@ -1896,6 +2181,7 @@ function formatDraftTimestamp(seconds: number): string {
 // ---- backup history dialog (P0-02) ----
 async function refreshBackupList() {
   const path = filePath.value
+  const session = documentSession
   backupSettingsError.value = ''
   if (!path) {
     backupList.value = []
@@ -1904,14 +2190,16 @@ async function refreshBackupList() {
   backupListLoading.value = true
   try {
     const list = (await ListBackups(path)) || []
+    if (session !== documentSession || path !== filePath.value) return
     backupList.value = [...list]
       .filter((b) => b && typeof b.id === 'string')
       .sort((a, b) => Number(b.id) - Number(a.id) || (a.id < b.id ? 1 : -1))
   } catch (e: unknown) {
+    if (session !== documentSession) return
     backupList.value = []
     backupSettingsError.value = '读取备份列表失败：' + errorMessage(e)
   } finally {
-    backupListLoading.value = false
+    if (session === documentSession) backupListLoading.value = false
   }
 }
 
@@ -1921,29 +2209,47 @@ function openBackupSettings() {
   void refreshBackupList()
 }
 
-async function restoreBackup(info: BackupInfoLike) {
+const comparison = shallowRef<{ backup:BackupContentLike; text:string; session:number; diff:ReturnType<typeof compareLines> }>()
+watch(backupSettingsVisible, () => { comparison.value = undefined }, {flush:'sync'})
+
+async function previewBackup(info: BackupInfoLike) {
   const path = filePath.value
   if (!path || restoringBackupId.value) return
+  const session = documentSession
+  const text = source.value
+  comparison.value = undefined
   restoringBackupId.value = info.id
   backupSettingsError.value = ''
   try {
     const backup: BackupContentLike | null = await LoadBackup(path, info.id)
-    if (!backup || filePath.value !== path) return
-    loadingFile = true
-    loadEditorDocument(backup.content || '')
-    fileEnc.value = backup.encoding || 'utf-8'
-    fileNewline.value = backup.newline || 'lf'
-    // Restore loads the editor only; the on-disk document changes on save.
-    markDirty()
-    renderDocument()
-    setTimeout(() => { loadingFile = false }, 0)
-    backupSettingsVisible.value = false
-    status.value = '已载入备份，保存前不会修改原文件'
+    if (!backup || filePath.value !== path || session !== documentSession) return
+    if (text !== source.value) {
+      backupSettingsError.value = '文档已编辑，请重新选择备份'
+      return
+    }
+    if (backupSettingsVisible.value) comparison.value = {backup, text, session, diff:compareLines(backup.content,text)}
   } catch (e: unknown) {
+    if (session !== documentSession) return
     backupSettingsError.value = '载入备份失败：' + errorMessage(e)
   } finally {
-    restoringBackupId.value = ''
+    if (session === documentSession) restoringBackupId.value = ''
   }
+}
+
+function confirmRestore() {
+  const item = comparison.value
+  if (!item || saving.value || item.session !== documentSession || item.text !== source.value) {
+    backupSettingsError.value = '当前文档已变化或正在保存，请重新对比'
+    return
+  }
+  loadingFile = true
+  loadEditorDocument(item.backup.content)
+  fileEnc.value = item.backup.encoding || 'utf-8'
+  fileNewline.value = item.backup.newline || 'lf'
+  markDirty()
+  renderDocument()
+  void nextTick(() => { loadingFile = false })
+  status.value = '已载入备份，保存前不会修改原文件'
 }
 
 function confirmSaveAsUtf8() {
@@ -1951,24 +2257,33 @@ function confirmSaveAsUtf8() {
   void writeDocument(true, true)
 }
 
-function confirmExit() {
-  // "不保存退出" abandons the current doc's content: clear its draft first
-  // (todo 10c). Note the button semantics: the exit modal's 不保存退出 calls
-  // this, so abandon before handing control to the Go side.
+async function confirmExit() {
   flushCurrentReadingPosition()
-  abandonDraftFor(filePath.value)
+  if (multi.value) {
+    for (const doc of tabs.value) {
+      if (doc !== active.value && doc.dirty) await removeDraft(await draftKey(doc.filePath, doc))
+    }
+  }
+  if (dirty.value) abandonDraftFor(filePath.value)
+  await clearingDraft
   ConfirmExit()
 }
 
 async function saveAndExit() {
-  await save()
-  if (!dirty.value) ConfirmExit()
-  else exitConfirmVisible.value = false
+  exitConfirmVisible.value = false
+  const pending = multi.value ? tabs.value.filter(d => d.dirty) : [active.value]
+  for (const doc of pending) {
+    if (doc !== active.value && !await switchTab(doc)) return
+    await save()
+    if (doc.dirty) return
+  }
+  await clearingDraft
+  if (!anyDirty.value) ConfirmExit()
 }
 
 async function reloadFromDisk() {
   fileChangedVisible.value = false
-  if (filePath.value) await loadPath(filePath.value)
+  if (filePath.value) await openDocument(() => ReadFileAt(filePath.value), true)
 }
 
 async function refreshRecents() {
@@ -2446,7 +2761,9 @@ function commitRenderedPreview(rendered: RenderedMarkdown, previousScroll: numbe
   outline.value = extractOutline(source.value)
   if (loadingFile) activeOutlineLine.value = outline.value[0]?.line || 0
   computeStats(source.value)
+  const epoch = workerEpoch
   nextTick(() => {
+    if (epoch !== workerEpoch) return
     const el = previewEl.value
     el?.querySelectorAll('table').forEach(table => {
       if (table.parentElement?.classList.contains('table-scroll')) return
@@ -2458,7 +2775,7 @@ function commitRenderedPreview(rendered: RenderedMarkdown, previousScroll: numbe
     if (el) {
       if (pendingAnchorRestore) {
         restoreReadingAnchor(el, pendingAnchorRestore)
-        readingAnchor = pendingAnchorRestore
+        active.value.anchor = pendingAnchorRestore
         pendingAnchorRestore = null
         pendingScrollReset = false
       } else if (pendingScrollReset) {
@@ -2475,6 +2792,7 @@ function commitRenderedPreview(rendered: RenderedMarkdown, previousScroll: numbe
     // before copy buttons are injected, and both before images resolve.
     void (async () => {
       await renderMermaidDiagrams()
+      if (epoch !== workerEpoch) return
       injectCopyButtons()
       resolveImages()
     })()
@@ -2497,6 +2815,31 @@ function renderError(e: unknown) {
   status.value = '渲染出错: ' + (e instanceof Error ? e.message : String(e))
 }
 
+// Retain only bounded, pre-DOM markup. Images and search marks stay document-local.
+const tabMarkup = new Map<DocumentSession, { source: string; rendered: RenderedMarkdown }>()
+watch([multi, tabs], () => {
+  for (const doc of tabMarkup.keys()) {
+    if (!multi.value || !tabs.value.includes(doc)) tabMarkup.delete(doc)
+  }
+})
+function renderCurrentDocument(): RenderedMarkdown {
+  const doc = active.value
+  if (!multi.value) return renderMarkdownDocument(doc.source)
+  const cached = tabMarkup.get(doc)
+  tabMarkup.delete(doc)
+  if (cached?.source === doc.source) {
+    tabMarkup.set(doc, cached)
+    return cached.rendered
+  }
+  const result = renderMarkdownDocument(doc.source)
+  const size = 'html' in result ? result.html.length : result.blocks.reduce((n, block) => n + block.length, 0)
+  if (size >= 16384 && size + doc.source.length <= 1048576) {
+    if (tabMarkup.size >= 4) tabMarkup.delete(tabMarkup.keys().next().value!)
+    tabMarkup.set(doc, { source: doc.source, rendered: result })
+  }
+  return result
+}
+
 // Synchronous full render: document open/switch, mode switch from edit, and
 // the worker-unavailable/raw-HTML fallbacks.
 function render() {
@@ -2510,7 +2853,7 @@ function render() {
   const el = previewEl.value
   const st = el ? el.scrollTop : 0
   try {
-    commitRenderedPreview(renderMarkdownDocument(source.value), st)
+    commitRenderedPreview(renderCurrentDocument(), st)
   } catch (e: unknown) {
     renderError(e)
   }
@@ -3078,6 +3421,15 @@ function scrollPreviewToLine(line: number) {
 // Highlight the outline entry that contains the given 1-indexed source line,
 // so the outline doubles as a reading-position indicator.
 const activeOutlineLine = ref(0)
+watch(activeOutlineLine, async () => {
+  if (!outlineVisible.value || outlineQuery.value) return
+  await nextTick()
+  const row = document.querySelector<HTMLElement>('.outline-item.active')
+  const box = row?.parentElement
+  if (!row || !box) return
+  const delta = row.getBoundingClientRect().top - box.getBoundingClientRect().top
+  if (delta < 38 || delta + row.offsetHeight > box.clientHeight) box.scrollTop += delta - box.clientHeight / 2
+})
 function updateActiveOutline(line: number) {
   let cur = 0
   for (const o of outline.value) {
@@ -3147,14 +3499,14 @@ function restoreReadingAnchor(pv: HTMLElement, anchor: ReadingAnchor) {
 
 function restoreReadingPosition() {
   const pv = previewEl.value
-  if (!pv || viewMode.value === 'edit' || !readingAnchor) return
-  restoreReadingAnchor(pv, readingAnchor)
+  if (!pv || viewMode.value === 'edit' || !active.value.anchor) return
+  restoreReadingAnchor(pv, active.value.anchor)
 }
 
 function rememberReadingPosition(pv: HTMLElement, persist = true) {
   const anchor = captureReadingAnchor(pv)
   if (!anchor) return
-  readingAnchor = anchor
+  active.value.anchor = anchor
   if (persist) schedulePersistReadingPosition()
 }
 
@@ -3179,8 +3531,8 @@ function persistReadingPositionNow() {
     clearTimeout(readingSaveTimer)
     readingSaveTimer = null
   }
-  if (!readingAnchor) return
-  readingPositions = putReadingPosition(readingPositions, positionKey(filePath.value), readingAnchor)
+  if (!active.value.anchor) return
+  readingPositions = putReadingPosition(readingPositions, documentKey(active.value), active.value.anchor)
   saveReadingPositions()
 }
 
@@ -3188,7 +3540,7 @@ function flushCurrentReadingPosition() {
   const pv = previewEl.value
   if (pv && viewMode.value !== 'edit' && pv.children.length) {
     const anchor = captureReadingAnchor(pv)
-    if (anchor) readingAnchor = anchor
+    if (anchor) active.value.anchor = anchor
   }
   persistReadingPositionNow()
 }
@@ -3205,12 +3557,14 @@ function resetPreviewPipeline() {
   }
 }
 
-function prepareReadingPositionFor(newPath: string) {
+function activateDocument(next: DocumentSession) {
   flushCurrentReadingPosition()
-  resetPreviewPipeline()
+  if (!immersive.value) active.value.mode = viewMode.value
+  active.value.editorTop = editorView?.scrollDOM.scrollTop || 0
+  activate(next, editorView?.state)
   pendingPreviewFullReplace = true
-  const saved = getReadingPosition(readingPositions, positionKey(newPath)) || null
-  readingAnchor = saved
+  const saved = next.anchor || getReadingPosition(readingPositions, documentKey(next)) || null
+  active.value.anchor = saved
   pendingAnchorRestore = saved
   pendingScrollReset = !saved
 }
@@ -3261,6 +3615,8 @@ function onPreviewScroll() {
 // outline is a global level tree, not a per-node tree. State is session-only.
 const visibleOutline = computed<{ item: OutlineItem; idx: number }[]>(() => {
   const all = outline.value
+  const term = outlineQuery.value.trim().toLowerCase()
+  if (term) return all.map((item,idx) => ({item,idx})).filter(o => o.item.text.toLowerCase().includes(term))
   const out: { item: OutlineItem; idx: number }[] = []
   if (!collapsedLevels.value.size) {
     for (let i = 0; i < all.length; i++) out.push({ item: all[i], idx: i })
@@ -3303,7 +3659,7 @@ function gotoOutline(o: OutlineItem) {
   // If any ancestor level of this item is collapsed, expand the chain first
   // (todo 7) so the jump target is visible in the outline.
   const idx = outline.value.indexOf(o)
-  if (idx >= 0 && collapsedLevels.value.size) {
+  if (!outlineQuery.value.trim() && idx >= 0 && collapsedLevels.value.size) {
     const toExpand = new Set(collapsedLevels.value)
     for (let i = 0; i < idx; i++) {
       const lvl = outline.value[i].level
@@ -3311,7 +3667,8 @@ function gotoOutline(o: OutlineItem) {
     }
     if (toExpand.size !== collapsedLevels.value.size) collapsedLevels.value = toExpand
   }
-  const el = previewEl.value?.querySelector('[id="' + CSS.escape(o.slug) + '"]')
+  const el = previewEl.value?.querySelector('[data-source-line="' + o.line + '"]') ||
+    previewEl.value?.querySelector('[id="' + CSS.escape(o.slug) + '"]')
   activeOutlineLine.value = o.line
   if (el && viewMode.value !== 'edit') {
     el.scrollIntoView({ behavior: 'smooth' })
@@ -3355,7 +3712,7 @@ watch(source, () => {
 
 function onKeydown(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) return
-  if (pdfSession.value || exportFailuresVisible.value) {
+  if (quickOpen.value || closePrompt.value || workspaceVisible.value || pdfSession.value || exportFailuresVisible.value) {
     if (e.key === 'Escape') dismissPanel(e)
     return
   }
@@ -3369,6 +3726,16 @@ function onKeydown(e: KeyboardEvent) {
     e.preventDefault()
     toggleImmersive()
     return
+  }
+  if (e.ctrlKey && !e.altKey && !immersive.value && !overlayBlocksChromeHide()) {
+    if (k === 'p') { e.preventDefault(); quickFind(); return }
+    if (multi.value && k === 'w') { e.preventDefault(); void closeTab(active.value); return }
+    if (multi.value && k === 'tab') {
+      e.preventDefault()
+      const count = tabs.value.length
+      void switchTab(tabs.value[(tabs.value.indexOf(active.value) + (e.shiftKey ? -1 : 1) + count) % count])
+      return
+    }
   }
   if (e.ctrlKey && !e.altKey) {
     if (k === 's' && e.shiftKey) {
@@ -3411,6 +3778,11 @@ function onKeydown(e: KeyboardEvent) {
 
 // Esc and the Android system back action dismiss one layer, topmost first.
 function dismissPanel(event: Event) {
+  if (quickOpen.value || closePrompt.value) {
+    quickOpen.value = closePrompt.value = false
+    event.preventDefault()
+    return
+  }
   if (exportFailuresVisible.value) {
     resolveExportFailures(false)
     event.preventDefault()
@@ -3424,6 +3796,7 @@ function dismissPanel(event: Event) {
   if (mathViewer.value) closeMathViewer()
   else if (galleryVisible.value) closeGallery()
   else if (readingSettingsVisible.value) readingSettingsVisible.value = false
+  else if (workspaceVisible.value) workspaceVisible.value = false
   else if (backupSettingsVisible.value) backupSettingsVisible.value = false
   else if (conflictVisible.value) cancelConflict()
   else if (draftRecoverVisible.value) rejectRecoverDraft()
@@ -3431,6 +3804,7 @@ function dismissPanel(event: Event) {
   else if (switchConfirmVisible.value) cancelSwitch()
   else if (fileChangedVisible.value) fileChangedVisible.value = false
   else if (exitConfirmVisible.value) exitConfirmVisible.value = false
+  else if (isPhone.value && paneOpen.value) paneOpen.value = false
   else if ((isPhone.value || immersive.value) && outlineVisible.value) outlineVisible.value = false
   else if (menu.value) closeMenu()
   else if (findVisible.value) closeFind()
@@ -3441,10 +3815,13 @@ function dismissPanel(event: Event) {
 
 let systemThemeListener: ((e: MediaQueryListEvent) => void) | null = null
 function flushReadingOnPageHide() {
+  void writeDraftSnapshot()
+  rememberWorkspace()
   flushCurrentReadingPosition()
 }
 function flushReadingOnVisibility() {
   if (document.visibilityState === 'hidden') {
+    rememberWorkspace()
     flushCurrentReadingPosition()
     void writeDraftSnapshot()
   }
@@ -3489,19 +3866,19 @@ onMounted(async () => {
       if (loadingFile || !filePath.value) return
       const path = filePath.value
       const generation = imageGeneration
-      const baseline = baselineSha
-      const stale = () => generation !== imageGeneration || path !== filePath.value || baseline !== baselineSha
+      const baseline = active.value.baseline
+      const stale = () => generation !== imageGeneration || path !== filePath.value || baseline !== active.value.baseline
       // Returning from a SAF picker emits a refresh even when the source
       // is unchanged. Reloading would invalidate an export awaiting access.
-      if (path.startsWith('content://') && baseline) {
-        const state = await GetFileState(path).catch(() => null)
-        if (stale() || (state?.exists && state.sha256 === baseline)) return
-      }
-      if (dirty.value) {
-        fileChangedVisible.value = true
-        return
-      }
       try {
+        if (path.startsWith('content://') && baseline) {
+          const state = await GetFileState(path)
+          if (stale() || (state.exists && state.sha256 === baseline)) return
+        }
+        if (dirty.value) {
+          fileChangedVisible.value = true
+          return
+        }
         const file = await ReadFileAt(path)
         if (stale()) return
         if (dirty.value) {
@@ -3511,7 +3888,7 @@ onMounted(async () => {
         applyLoaded(file)
         status.value = '文件已在磁盘上更新，已重新加载'
       } catch (error) {
-        if (!stale()) status.value = String(error)
+        if (!stale()) status.value = readErrorMessage(error)
       }
     },
     imeHeight: (cssValue) => {
@@ -3537,6 +3914,12 @@ onMounted(async () => {
   // A file passed on the command line (file association / "打开方式") wins
   // over the last-session restore — opening file A must never show file B.
   const startupFile = await GetStartupFile().catch(() => '')
+  const restored = multi.value && restoreSession.value && await restoreTabs(startupFile)
+  restoring = false
+  if (restored) {
+    void postStartup()
+    return
+  }
   if (startupFile) {
     if (!(await loadPath(startupFile))) {
       const known = recents.value.find((entry) => entry.id === startupFile)
@@ -3550,7 +3933,7 @@ onMounted(async () => {
   }
   // Startup restore: reopen the most recent file; if it vanished from disk,
   // drop it from the list instead of failing on every launch.
-  if (recents.value.length > 0) {
+  if (!multi.value && restoreSession.value && recents.value.length > 0) {
     const first = recents.value[0]
     if (!(await loadPath(first.id))) {
       await RemoveRecent(first.id)
@@ -3575,6 +3958,9 @@ onBeforeUnmount(() => {
     systemDarkQuery.removeEventListener('change', systemThemeListener)
   }
   flushCurrentReadingPosition()
+  cancelDraftTimers()
+  resetPreviewPipeline()
+  if (readingSaveTimer) clearTimeout(readingSaveTimer)
   renderWorker?.terminate()
   renderWorker = null
   workerBusy = false
@@ -3659,6 +4045,9 @@ onBeforeUnmount(() => {
           <button :disabled="exportBusy" @click="startHtmlExport"><ToolbarIcon name="export"/>导出 HTML</button>
           <button :disabled="exportBusy" @click="startZipExport"><ToolbarIcon name="export"/>打包 ZIP</button>
           <button :disabled="exportBusy" @click="startPdfExport"><ToolbarIcon name="export"/>导出 PDF</button>
+          <button v-if="!immersive" @click="showWorkspace"><ToolbarIcon name="split"/>文档工作区</button>
+          <button v-if="!immersive" @click="quickFind"><ToolbarIcon name="find"/>快速打开</button>
+          <button @click="workspaceVisible = true"><ToolbarIcon name="open"/>工作区授权</button>
           <button @click="openBackupSettings"><ToolbarIcon name="save"/>备份与恢复</button>
           <button :disabled="checkingUpdate" @click="manualCheckUpdate">
             <ToolbarIcon name="update"/>{{ checkingUpdate ? '检查中…' : '检查更新' }}
@@ -3700,6 +4089,28 @@ onBeforeUnmount(() => {
         <span v-else-if="findCapped" class="find-error" role="alert">匹配超过上限，请缩小查找范围后再全部替换</span>
       </div>
     </div>
+    <div v-if="multi && !immersive" class="tab-strip">
+      <button class="pane-toggle" :aria-expanded="paneOpen" @click="paneOpen=!paneOpen">
+        <ToolbarIcon name="open"/>{{ isPhone ? '文档 · ' + tabs.length : '工作区' }}
+      </button>
+      <div v-if="!isPhone" class="doc-tabs">
+        <div v-for="doc in tabs" :key="documentKey(doc)" class="doc-tab" :class="{current:doc===active}">
+          <button :title="doc.filePath || tabName(doc)" :aria-pressed="doc===active" @click="switchTab(doc)">
+            <span v-if="doc.dirty" class="tab-dirty">●</span>{{ tabName(doc, tabs) }}
+          </button>
+          <button :aria-label="'关闭 '+tabName(doc)" @click="closeTab(doc)"><ToolbarIcon name="close"/></button>
+        </div>
+      </div>
+      <button class="quick-toggle" @click="quickFind"><ToolbarIcon name="find"/>快速打开<kbd v-if="!isPhone">Ctrl P</kbd></button>
+    </div>
+    <div v-if="missingTabs.length" class="save-error" role="alert">
+      <span>无法恢复 {{ missingTabs.join('、') }}，请检查文件或授权。</span>
+      <button @click="missingTabs=[]">知道了</button>
+    </div>
+    <div class="work-body">
+    <WorkspacePane v-if="multi" :immersive="immersive" ref="pane" :tabs="tabs" :active="active"
+      :phone="isPhone" v-model:visible="paneOpen" v-model:restore="restoreSession" v-model:quick="quickOpen"
+      :current-line="currentLine" @jump="jumpToPlace" @open="openRecent" @select="switchTab" @close="closeTab" @leave="leaveWorkspace"/>
     <div class="main" :class="'mode-' + viewMode">
       <div class="editor" ref="editorHost" @compositionend="scheduleDraftSave"></div>
       <div
@@ -3716,6 +4127,8 @@ onBeforeUnmount(() => {
       <div v-if="outlineVisible && isPhone" class="outline-mask" @click="outlineVisible = false"></div>
       <div v-if="outlineVisible" class="outline" :class="{ 'outline-drawer': isPhone }">
         <div class="outline-title">文档大纲</div>
+        <input v-model="outlineQuery" type="search" class="outline-query" aria-label="筛选标题" placeholder="筛选标题" @keydown.esc.stop="outlineQuery=''"/>
+        <div v-if="outline.length && !visibleOutline.length" class="outline-empty">未找到标题</div>
         <div v-if="!outline.length" class="outline-empty">（无标题）</div>
         <div
           v-for="vo in visibleOutline"
@@ -3733,6 +4146,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+    </div>
     </div>
     <div v-if="immersive" class="reading-hud" role="status" aria-live="off">
       <span class="reading-hud-chapter" :title="activeChapter || '正文'">{{ activeChapter || '正文' }}</span>
@@ -3754,6 +4168,10 @@ onBeforeUnmount(() => {
         {{ saving ? saveLabel : saveError ? '保存失败' : status || saveLabel }}
       </span>
     </footer>
+    <div v-if="draftError" class="save-error draft-error" role="alert">
+      <span>{{ draftError }}</span>
+      <button @click="writeDraftSnapshot">重试草稿</button>
+    </div>
     <div v-if="saveError" class="save-error" role="alert">
       <span>{{ saveError }}</span>
       <button :disabled="saving" @click="writeDocument(retryAs, retryUtf8)">重试</button>
@@ -3762,7 +4180,7 @@ onBeforeUnmount(() => {
     <div v-if="exitConfirmVisible" class="modal-mask">
       <div class="modal">
         <div class="modal-title">未保存的修改</div>
-        <div class="modal-body">文档有未保存的修改。要怎么处理？</div>
+        <div class="modal-body">{{ multi ? tabs.filter(d => d.dirty).length + ' 份文档' : '文档' }}有未保存的修改。要怎么处理？</div>
         <div class="modal-actions">
           <button @click="saveAndExit">保存并退出</button>
           <button @click="confirmExit">不保存退出</button>
@@ -3816,6 +4234,18 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <WorkspaceAccess v-model="workspaceVisible" @selected="workspaceFolder" />
+    <div v-if="closePrompt" class="modal-mask">
+      <div class="modal" role="dialog" aria-label="关闭文档">
+        <div class="modal-title">关闭「{{ displayPath }}」？</div>
+        <div class="modal-body">此文档还有未保存的修改。</div>
+        <div class="modal-actions">
+          <button @click="finishClose(false)">保存并关闭</button>
+          <button @click="finishClose(true)">放弃修改</button>
+          <button @click="closePrompt=false">取消</button>
+        </div>
+      </div>
+    </div>
     <div v-if="backupSettingsVisible" class="modal-mask" @click.self="backupSettingsVisible = false">
       <div class="modal backup-dialog" role="dialog" aria-modal="true" aria-label="备份与恢复">
         <div class="modal-title">备份与恢复</div>
@@ -3835,11 +4265,24 @@ onBeforeUnmount(() => {
           <div v-for="b in backupList" :key="b.id" class="backup-row">
             <span class="backup-time">{{ formatTimestamp(b.createdAt) }}</span>
             <span class="backup-size">{{ formatFileSize(b.size) }}</span>
-            <button type="button" :disabled="!!restoringBackupId" @click="restoreBackup(b)">
-              {{ restoringBackupId === b.id ? '载入中…' : '载入' }}
+            <button type="button" :disabled="!!restoringBackupId" @click="previewBackup(b)">
+              {{ restoringBackupId === b.id ? '载入中…' : '对比' }}
             </button>
           </div>
         </div>
+        <section v-if="comparison" class="backup-compare">
+          <strong>{{ formatTimestamp(comparison.backup.createdAt) }} · {{ comparison.backup.encoding }} / {{ comparison.backup.newline }}</strong>
+          <p>{{ comparison.diff.count ? '− 备份内容　+ 当前编辑内容' : '正文相同' }}</p>
+          <div class="diff-lines">
+            <div v-for="(change,i) in comparison.diff.changes" :key="i" :class="change.sign==='+'?'added':'removed'">{{ change.sign }} {{ change.line }}　{{ change.text }}</div>
+          </div>
+          <p v-if="comparison.diff.count>300">共 {{ comparison.diff.count }} 行差异，显示前 300 行。</p>
+          <p>恢复将替换当前编辑内容，保存前不修改原文件。</p>
+          <div class="modal-actions">
+            <button @click="comparison=undefined">取消恢复</button>
+            <button class="primary" :disabled="saving" @click="confirmRestore">确认恢复</button>
+          </div>
+        </section>
         <div v-if="backupSettingsError" class="backup-error" role="alert">{{ backupSettingsError }}</div>
         <div class="modal-actions">
           <button type="button" @click="backupSettingsVisible = false">完成</button>
@@ -4152,7 +4595,22 @@ button svg, .status svg { flex: none; }
 .findbar input { width: 240px; min-width: 0; padding: 6px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
 .find-opt { min-width: 34px; padding-inline: 7px !important; font-family: "Cascadia Code", Consolas, monospace; }
 .find-count { min-width: 44px; text-align: center; color: var(--muted); font-size: 12px; white-space: nowrap; }
-.main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: minmax(0,1fr); overflow: hidden; }
+.work-body { flex:1; display:flex; min-height:0; min-width:0 }
+.tab-strip,.doc-tabs,.doc-tab,.tab-strip button { display:flex; align-items:center; min-width:0 }
+.tab-strip { flex:none; justify-content:space-between; color:var(--muted); border-bottom:1px solid var(--border); background:var(--panel); font-size:13px }
+.tab-strip button { gap:7px; padding:8px 11px; min-height:37px; white-space:nowrap }
+.tab-strip button:hover { background:var(--hover); color:var(--fg) }
+.tab-strip svg { width:16px; height:16px }
+.pane-toggle[aria-expanded=true] { color:var(--accent-border); background:var(--accent) }
+.quick-toggle kbd { border:1px solid var(--border); border-radius:5px; padding:1px 5px; font-size:11px }
+.doc-tabs { flex:1; overflow-x:auto; scrollbar-width:thin }
+.doc-tab { flex:none; max-width:220px; border-inline-end:1px solid var(--border) }
+.doc-tab.current { color:var(--fg); background:var(--bg); box-shadow:inset 0 2px var(--rule) }
+.doc-tab button:first-child { display:block; text-overflow:ellipsis; overflow:hidden }
+.doc-tab button:last-child { padding:5px; margin-right:4px; flex:none; min-height:24px; border-radius:6px }
+.tab-dirty { color:var(--danger); margin-right:6px; font-size:10px }
+.outline-query { position:sticky; top:0; z-index:1; width:100%; margin-bottom:10px; padding:7px 10px; background:var(--input-bg); color:var(--fg); border:1px solid var(--border); border-radius:7px; font-size:13px }
+.main { flex: 1; min-width:0; min-height: 0; display: grid; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: minmax(0,1fr); overflow: hidden; }
 .mode-split { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; }
 .editor, .preview, .outline { min-width: 0; height: 100%; overscroll-behavior: contain; }
 .editor { overflow: hidden; }
@@ -4434,6 +4892,11 @@ button svg, .status svg { flex: none; }
 .backup-section-title { font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
 .backup-empty { font-size: 13px; color: var(--muted); padding: 8px 0 12px; }
 .backup-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; max-height: 220px; overflow: auto; }
+.backup-compare { font-size:13px; line-height:1.6 }
+.diff-lines { max-height:32vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-family:monospace }
+.diff-lines div { padding:4px 8px }
+.added { background:#20a56824; border-left:3px solid #20a568 }
+.removed { background:#d04a4024; border-left:3px solid #d04a40 }
 .backup-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
 .backup-time { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .backup-size { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }

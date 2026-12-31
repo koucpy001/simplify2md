@@ -991,7 +991,7 @@ export interface OutlineItem {
 export function extractOutline(source: string): OutlineItem[] {
   const lines = withoutBom(source).split('\n');
   const items: OutlineItem[] = [];
-  let inFence = false;
+  let fenceMarker = '';
   // Front matter (`---` … `---`) is not part of the document body: its closing
   // `---` would otherwise be misread as a level-2 setext heading.
   let inFrontMatter = lines.length > 0 && /^---\s*$/.test(lines[0]);
@@ -1002,13 +1002,15 @@ export function extractOutline(source: string): OutlineItem[] {
       if (i > 0 && /^---\s*$/.test(line)) inFrontMatter = false;
       continue;
     }
-    // Fence toggle must match the rest of the pipeline: both ``` and ~~~.
-    const fence = /^(\s*)(```+|~~~+)/.exec(line);
-    if (fence) {
-      inFence = !inFence;
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMarker) {
+      if (fence && fence[1].startsWith(fenceMarker) && !fence[2].trim()) fenceMarker = '';
       continue;
     }
-    if (inFence) continue;
+    if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+      fenceMarker = fence[1];
+      continue;
+    }
     // ATX heading: `#` … `######`.
     const m = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
     if (m) {

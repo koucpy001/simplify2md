@@ -298,3 +298,18 @@ func TestLoadImageTooLarge(t *testing.T) {
 		t.Fatalf("want size-cap error, got %v", err)
 	}
 }
+
+func TestShortChineseBackupEncodingStable(t *testing.T) {
+	for _, enc := range []string{"gb18030", "big5"} {
+		const original = "第一行\r\n第二行\r\n"
+		data, err := encodeContent(original, enc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 50; i++ {
+			if got := detectEncoding(data); got != enc || decodeBytes(data, got) != original {
+				t.Fatalf("expected %s, got %s", enc, got)
+			}
+		}
+	}
+}

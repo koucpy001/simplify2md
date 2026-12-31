@@ -73,6 +73,12 @@ jobs:
             echo ""
             echo "## 更新内容"
             echo ""
+            # 正式版优先使用已审阅的中文更新日志，保留上方下载说明。
+            notes="docs/releases/$GITHUB_REF_NAME.md"
+            if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -s "$notes" ]]; then
+              cat "$notes"
+              exit 0
+            fi
             # 正式版（tag 不含 "-"）必须以最近一个正式版为基线：--exclude='*-*' 排除 rc 等
             # 预发布标签，否则 v0.3.0 的更新内容会退化成 v0.3.0-rc2..v0.3.0 的几行内部提交；
             # 预发布版保持原行为（取任意最近标签），rc 迭代之间的增量才有意义。

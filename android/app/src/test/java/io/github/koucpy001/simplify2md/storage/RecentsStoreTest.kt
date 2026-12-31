@@ -12,6 +12,25 @@ import org.junit.Test
  */
 class RecentsStoreTest {
 
+    @Test
+    fun backgroundTabsKeepGrantsUntilClosedEvenAfterClear() {
+        val releaser = RecordingGrantReleaser()
+        val recents = store(releaser = releaser)
+        val a = "content://d/a"
+        val b = "content://d/b"
+        recents.record(safeDocument(a, "a.md"))
+        recents.record(safeDocument(b, "b.md"))
+        recents.setWorkspace(b, setOf(a, b))
+        recents.clear()
+        assertTrue(releaser.released.isEmpty())
+        recents.setWorkspace(a, setOf(a, b))
+        assertEquals(a, recents.current())
+        recents.setWorkspace(a, setOf(a))
+        assertEquals(listOf(b), releaser.released)
+        recents.setWorkspace("", emptySet())
+        assertEquals(listOf(b, a), releaser.released)
+    }
+
     private fun store(
         files: FakeConfigFiles = FakeConfigFiles(),
         releaser: RecordingGrantReleaser = RecordingGrantReleaser(),

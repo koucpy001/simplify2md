@@ -80,7 +80,7 @@ class AndroidExportSaveLauncher(
 
 /** Writes export bytes to the SAF-created document. */
 class AndroidExportDocumentWriter(private val resolver: ContentResolver) : ExportDocumentWriter {
-    override fun write(uri: String, bytes: ByteArray) {
+    override fun write(uri: String, input: java.io.InputStream) {
         // Never request truncation. Check and write through the same descriptor.
         // A provider may return a pre-existing document, so never delete on failure.
         val descriptor = resolver.openFileDescriptor(Uri.parse(uri), "rw")
@@ -88,7 +88,7 @@ class AndroidExportDocumentWriter(private val resolver: ContentResolver) : Expor
         descriptor.use {
             ExportStore.requireEmptyDestination(it.statSize)
             ParcelFileDescriptor.AutoCloseOutputStream(it).use { stream ->
-                stream.write(bytes)
+                input.copyTo(stream)
                 stream.flush()
             }
         }

@@ -35,7 +35,8 @@ import (
 
 // App struct
 type App struct {
-	ctx context.Context
+	workspace workspaceGrant
+	ctx       context.Context
 	// dirty/forceQuit are written from JS-binding goroutines and read on the
 	// window-close path — atomics keep that cross-thread handoff race-free.
 	dirty     atomic.Bool
@@ -57,7 +58,7 @@ type App struct {
 	// updateClient / updateBaseURL let tests point CheckForUpdate at an
 	// httptest.Server; nil/empty fall back to safe production defaults (GitHub
 	// API, hard 5s timeout) so the app never hangs on a flaky network.
-	updateClient *http.Client
+	updateClient  *http.Client
 	updateBaseURL string
 	// draftDir overrides the autosave directory (default under UserConfigDir).
 	// Tests set it to t.TempDir() to stay off the real filesystem.
@@ -80,9 +81,9 @@ type App struct {
 }
 
 const (
-	updateDefaultURL  = "https://api.github.com/repos/koucpy001/simplify2md/releases/latest"
+	updateDefaultURL    = "https://api.github.com/repos/koucpy001/simplify2md/releases/latest"
 	updateSafeURLPrefix = "https://github.com/koucpy001/simplify2md/releases"
-	updateTimeout     = 5 * time.Second
+	updateTimeout       = 5 * time.Second
 )
 
 // draftKeyRe is the only gate on where a draft may be written: a 40-hex sha1
@@ -93,7 +94,7 @@ var draftKeyRe = regexp.MustCompile(`^[0-9a-f]{40}$|^untitled$`)
 
 func NewApp() *App {
 	return &App{
-		updateClient: &http.Client{Timeout: updateTimeout},
+		updateClient:  &http.Client{Timeout: updateTimeout},
 		updateBaseURL: updateDefaultURL,
 	}
 }
@@ -918,8 +919,29 @@ func detectEncoding(b []byte) string {
 	if utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
 		return "utf-8"
 	}
-	if res, err := chardet.NewTextDetector().DetectBest(b); err == nil {
-		switch res.Charset {
+	// DetectBest returns whichever parallel recognizer finished first on a tie.
+	results, _ := chardet.NewTextDetector().DetectAll(b)
+	if len(results) > 1 && results[0].Confidence == results[1].Confidence {
+		// Mirror Android's CommonHanStatisticDetector for ambiguous short text.
+		score := func(s string) int {
+			const common = "的一是了我不人在他有这個上来到时地說去子就出也会着看那你好和又里過对得以然家她後天小而心下門么之都可乐年頭生孩子見很大地方行事開长樣間想問工白发文方親些主當從动才表國為與於還沒個麼這說會時來裡過著"
+			count := 0
+			for _, r := range s {
+				if r == utf8.RuneError {
+					return -1
+				}
+				if r > 127 && strings.ContainsRune(common, r) {
+					count++
+				}
+			}
+			return count
+		}
+		big := score(decodeBytes(b, "big5"))
+		if big > 0 && big > score(decodeBytes(b, "gb18030")) {
+			return "big5"
+		}
+	} else if len(results) > 0 {
+		switch results[0].Charset {
 		case "GB-2312", "GB18030", "GBK":
 			return "gb18030"
 		case "Big5":

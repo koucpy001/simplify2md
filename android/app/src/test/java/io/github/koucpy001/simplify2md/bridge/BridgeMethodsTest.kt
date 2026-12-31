@@ -10,6 +10,10 @@ class BridgeMethodsTest {
     @Test
     fun whitelistIsExactlyTheDispatchableNames() {
         val expected = setOf(
+            "SetWorkspaceDocuments",
+            "PickWorkspace",
+            "ListWorkspace",
+            "ReadWorkspaceText",
             "OpenFile",
             "SaveFile",
             "PickSavePath",
@@ -40,8 +44,8 @@ class BridgeMethodsTest {
             "SaveZipExport",
         )
         assertEquals(expected, BridgeMethods.WHITELIST)
-        assertEquals(28, BridgeMethods.WHITELIST.size)
-        assertEquals(27, BridgeMethods.APP_FUNCTION_COUNT)
+        assertEquals(32, BridgeMethods.WHITELIST.size)
+        assertEquals(31, BridgeMethods.APP_FUNCTION_COUNT)
     }
 
     @Test

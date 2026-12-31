@@ -79,6 +79,40 @@ class ImageTreeStore(
     private val grants = LinkedHashMap<String, TreeGrant>()
     private val sessionDenied = HashSet<String>()
     private var activeTreeUri: String? = null
+    private var workspaceUri: String? = null
+    private var documents = emptySet<String>()
+
+    // Workspace grants already have read access. Never request write access for them.
+    fun selectWorkspace(uri: String) {
+        val persisted = persistence.persistedTreeUris()
+        synchronized(lock) {
+            workspaceUri = uri
+            for (key in persisted + uri) {
+                if (key !in grants || key == uri) {
+                    grants.remove(key)
+                    grants[key] = TreeGrant(key, treeDocIdOf(key).orEmpty(), authorityOf(key), GrantLevel.PERSISTED)
+                }
+            }
+            trim()
+        }
+    }
+
+    fun protectDocuments(ids: Set<String>) = synchronized(lock) {
+        documents = ids
+        trim()
+    }
+
+    private fun trim() {
+        while (grants.size > maxTrees) {
+            val oldest = grants.values.firstOrNull { grant ->
+                val root = grant.treeDocId
+                grant.treeUri != activeTreeUri && grant.treeUri != workspaceUri &&
+                    documents.none { it.startsWith(if (root.endsWith(':')) root else "$root/") }
+            } ?: break
+            grants.remove(oldest.treeUri)
+            releaseQuietly(oldest.treeUri)
+        }
+    }
 
     /**
      * Records a freshly granted tree. [activeDocumentUri] is the document that
@@ -94,18 +128,12 @@ class ImageTreeStore(
         }
         val grant = TreeGrant(treeUri, treeDocIdOf(treeUri).orEmpty(), authorityOf(treeUri), level)
 
-        val evicted = ArrayList<TreeGrant>()
         synchronized(lock) {
             grants.remove(treeUri)
             grants[treeUri] = grant
             if (activeDocumentUri != null) activeTreeUri = treeUri
-            while (grants.size > maxTrees) {
-                val oldest = grants.entries.firstOrNull { it.key != activeTreeUri } ?: break
-                grants.remove(oldest.key)
-                evicted.add(oldest.value)
-            }
+            trim()
         }
-        evicted.forEach { releaseQuietly(it.treeUri) }
         if (level == GrantLevel.SESSION) onSessionGrant(grant)
         return grant
     }

@@ -35,6 +35,29 @@ beforeEach(async t => {
   await page.addInitScript(() => {
     window.__bridge = {
       __bridgeCall(id, method, args) {
+        if (method === 'PickWorkspace') return window.__bridgeResolve(id, JSON.stringify(window.tree || ''))
+        if (method === 'ReadWorkspaceText') {
+          const [,path] = JSON.parse(args)
+          ;(window.scanned ??= []).push(path)
+          const text = window.files?.[path]?.content ?? window.scanText
+          if (text == null) return window.__bridgeReject(id, 'unreadable')
+          if (window.pauseScan) { window.finishScan = () => window.__bridgeResolve(id, JSON.stringify(text)); return }
+          return window.__bridgeResolve(id, JSON.stringify(text))
+        }
+        if (method === 'ListWorkspace') {
+          window.listed = JSON.parse(args)
+          ;(window.lists ??= []).push(window.listed)
+          if (window.nodes) return window.__bridgeResolve(id, JSON.stringify(window.nodes[window.listed[1]] || []))
+          if (window.treeError) return window.__bridgeReject(id, window.treeError)
+          return window.__bridgeResolve(id, JSON.stringify([{ name: '论文.md', id: 'a', directory: false }]))
+        }
+        if (method === 'SaveDraft' && window.failDraft) return window.__bridgeReject(id, 'no space')
+        if (method === 'OpenFile' && window.delayOpen) {
+          window.delayOpen = false
+          const result = JSON.stringify(window.file)
+          window.finishOpen = () => window.__bridgeResolve(id, result)
+          return
+        }
         if (method === 'OpenFile' && window.cancelOpen) return window.__bridgeReject(id, 'cancelled')
         if (method === 'SaveFile') {
           if (window.failSave) return window.__bridgeReject(id, window.failSaveMessage || '磁盘空间不足')
@@ -189,7 +212,9 @@ beforeEach(async t => {
           else window.__bridgeResolve(id, JSON.stringify(dest))
           return
         }
+        if (method === 'SetWorkspaceDocuments') window.pinned = JSON.parse(args)[2]
         if (method === 'ReadFileAt') {
+          if (!window.firstPins) window.firstPins=window.pinned || []
           const path = JSON.parse(args)[0]
           const file = window.files && Object.prototype.hasOwnProperty.call(window.files, path)
             ? window.files[path]
@@ -267,6 +292,429 @@ async function open(name, content) {
   await click('编辑')
   await editor().focus()
 }
+
+test('P0-01 draft failure is visible and retry writes the newest snapshot within two seconds', async () => {
+  const key = sha1(await openTracked('retry.md', 'a'))
+  await page.evaluate(() => { window.failDraft = true })
+  await page.keyboard.press('Control+End')
+  await page.keyboard.insertText('甲')
+  await page.locator('.draft-error').waitFor({ timeout: 2000 })
+  await page.keyboard.insertText('乙')
+  await page.evaluate(() => { window.failDraft = false })
+  await click('重试草稿')
+  await page.waitForFunction(k => window.drafts?.[k] === 'a甲乙', key, { timeout: 2000 })
+  await page.keyboard.insertText('丙')
+  await page.waitForFunction(k => window.drafts?.[k] === 'a甲乙丙', key, { timeout: 2000 })
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+})
+
+test('P0-02 late picker cannot replace edits made while waiting', async () => {
+  await openTracked('first.md', 'original')
+  await page.evaluate(() => { window.delayOpen = true; window.file = { path: 'other.md', content: 'late' } })
+  await page.keyboard.press('Control+o')
+  await page.waitForFunction(() => !!window.finishOpen)
+  await editor().focus()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.insertText('!')
+  await page.evaluate(() => window.finishOpen())
+  await page.waitForTimeout(100)
+  assert.equal(await editor().innerText(), 'original!')
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+})
+
+test('P0-01 continuous input flushes before five seconds without an idle gap', async () => {
+  const key = sha1(await openTracked('持续.md', 'start'))
+  await page.keyboard.press('Control+End')
+  const start = Date.now()
+  do {
+    await page.keyboard.insertText('字')
+    await page.waitForTimeout(250)
+  } while (Date.now() - start < 4350)
+  assert.match(await page.evaluate(k => window.drafts?.[k], key), /^start字+$/)
+  await page.waitForFunction(k => window.drafts?.[k] === document.querySelector('.cm-content').innerText, key, { timeout: 2000 })
+})
+
+test('P0-01 ten slow writes with background flush and ten failures recover the latest edit', async () => {
+  const key = sha1(await openTracked('slow.md', 'a'))
+  const flush = () => page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+  await page.keyboard.press('Control+End')
+  for (let i = 0; i < 10; i++) {
+    await page.evaluate(() => { window.finishDraft = null; window.delayDraft = true })
+    await page.keyboard.insertText('b')
+    await flush()
+    await page.waitForFunction(() => !!window.finishDraft)
+    await page.keyboard.insertText('c')
+    await flush()
+    await page.evaluate(() => window.finishDraft())
+    await page.waitForFunction(k => window.drafts?.[k] === document.querySelector('.cm-content').innerText, key)
+    await page.evaluate(() => { window.failDraft = true })
+    await page.keyboard.insertText('d')
+    await flush()
+    await page.locator('.draft-error').waitFor()
+    await page.evaluate(() => { window.failDraft = false })
+    await click('重试草稿')
+    await page.locator('.draft-error').waitFor({ state: 'hidden' })
+    assert.equal(await page.evaluate(k => window.drafts[k], key), 'a' + 'bcd'.repeat(i + 1))
+    await editor().focus()
+    await page.keyboard.press('Control+End')
+  }
+})
+
+test('P0-02 100 rapid same-name switches and a stale open response stay isolated', async () => {
+  const paths = ['content://left/同名.md', 'content://right/同名.md']
+  await page.evaluate(paths => {
+    window.files = Object.fromEntries(paths.map((path, index) => [path, {
+      path, name: '同名.md', content: '# 第' + index + '篇', encoding: 'utf-8',
+      newline: index ? 'crlf' : 'lf', sha256: 'doc' + index,
+    }]))
+    window.file = { path: 'late', content: '迟到的结果' }
+    window.delayOpen = true
+  }, paths)
+  await click('打开')
+  await page.waitForFunction(() => !!window.finishOpen)
+  for (let i = 0; i < 100; i++) {
+    await page.evaluate(path => window.__bridgeEmit('mdview:open-path', JSON.stringify(path)), paths[i % 2])
+    await page.waitForFunction(n => document.querySelector('.cm-content')?.textContent === '# 第' + n + '篇', i % 2)
+  }
+  await page.evaluate(() => window.finishOpen())
+  await page.waitForFunction(() => document.querySelector('.preview h1')?.textContent.includes('第1篇'))
+  await click('编辑')
+  await editor().focus()
+  await page.keyboard.press('Control+z')
+  assert.equal(await editor().innerText(), '# 第1篇')
+  await page.keyboard.insertText('末')
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+  await page.waitForFunction(k => window.drafts?.[k]?.includes('末'), sha1(paths[1]))
+  assert.equal(await page.evaluate(k => window.drafts?.[k], sha1(paths[0])), undefined)
+})
+
+test('P0-01 ten cold starts restore only the last completed native snapshot', async () => {
+  let expected = '恢复'
+  const key = sha1('session')
+  await page.addInitScript(() => {
+    window.drafts = JSON.parse(localStorage.getItem('test-cold-drafts') || '{}')
+  })
+  await page.evaluate(data => localStorage.setItem('test-cold-drafts', JSON.stringify(data)), { [key]: expected })
+  for (let i = 0; i < 10; i++) {
+    await page.reload()
+    const modal = page.locator('.draft-recovery')
+    await modal.getByRole('button', { name: '恢复', exact: true }).click()
+    await click('编辑')
+    assert.equal(await editor().innerText(), expected)
+    await editor().focus()
+    await page.keyboard.press('Control+End')
+    await page.keyboard.insertText(String(i))
+    expected += i
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    await page.waitForFunction(([key, expected]) => window.drafts[key] === expected, [key, expected])
+    await page.evaluate(() => localStorage.setItem('test-cold-drafts', JSON.stringify(window.drafts)))
+    await page.keyboard.insertText('尚未写入')
+  }
+})
+
+test('P0-02 unnamed drafts do not overwrite a deferred legacy draft', async () => {
+  await page.evaluate(() => { window.drafts = { untitled: 'older' } })
+  await click('编辑')
+  await editor().focus()
+  await page.keyboard.insertText('最新')
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+  await page.waitForFunction(() => Object.values(window.drafts).includes('最新'))
+  assert.equal(await page.evaluate(() => window.drafts.untitled), 'older')
+})
+
+test('P0-03 cancelled, unavailable and revoked workspaces leave the document usable', async () => {
+  await openTracked('single.md', '原文')
+  await page.keyboard.insertText('未保存')
+  await click('更多')
+  await click('工作区授权')
+  await click('选择文件夹')
+  assert.equal(await page.evaluate(() => window.listed), undefined)
+  await page.evaluate(() => { window.tree = 'content://tree/test' })
+  await click('选择文件夹')
+  await page.getByText(/1 个 Markdown/).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.listed), ['content://tree/test', ''])
+  for (const err of ['workspace-permission', 'workspace-unsupported', 'workspace-unavailable']) {
+    await page.evaluate(e => { window.treeError = e }, err)
+    await click('重新检查')
+    await page.locator('.workspace-error').waitFor()
+    assert.match(await page.locator('.workspace-error').innerText(), /单独打开/)
+  }
+  await click('完成')
+  assert.equal(await editor().innerText(), '未保存原文')
+  assert.equal(await page.locator('.dirty-dot').count(), 1)
+})
+
+async function workspace(width = 1280) {
+  await page.setViewportSize({ width, height: 800 })
+  await click('更多')
+  await click('文档工作区')
+  await page.locator('.workspace-pane').waitFor({ timeout: 1500 })
+}
+async function workspaceFiles(count) {
+  await page.evaluate(count => {
+    window.files = {}
+    for (let i=0; i<count; i++) {
+      const path = 'content://test/' + i
+      window.files[path] = { path, name: '文档' + i + '.md', content: '# 标题' + i + '\n\n正文', sha256:'v1' }
+    }
+  }, count)
+}
+async function openNative(i) {
+  await page.evaluate(i => window.__bridgeEmit('mdview:open-path', JSON.stringify('content://test/' + i)), i)
+  await page.locator('.path').filter({ hasText: '文档' + i + '.md' }).waitFor()
+}
+test('workspace P1-01 lazy folders, quick path selection and workspace replacement', async () => {
+  await workspace()
+  await workspaceFiles(2)
+  await page.evaluate(() => {
+    window.tree = 'D:/论文'
+    window.nodes = { '': [{ id:'子目录', name:'中文 子目录', directory:true }, { id:'content://test/0', name:'Paper.md', directory:false }],
+      子目录: [{ id:'content://test/1', name:'Paper.md', directory:false }] }
+  })
+  await click('选择文件夹')
+  await page.getByText('中文 子目录', {exact:true}).click()
+  await page.waitForFunction(() => window.lists.length === 2)
+  assert.deepEqual(await page.evaluate(() => window.lists), [['D:/论文',''], ['D:/论文','子目录']])
+  await page.keyboard.press('Control+p')
+  await page.getByLabel('搜索文件名或相对路径').fill('中文 子目录/pap')
+  await page.locator('.quick-result').click()
+  await page.locator('.path').filter({hasText:'文档1.md'}).waitFor()
+  await page.evaluate(() => { window.tree='D:/新'; window.nodes={'':[]} })
+  await click('选择文件夹')
+  await page.keyboard.press('Control+p')
+  await page.getByLabel('搜索文件名或相对路径').fill('paper')
+  assert.equal(await page.locator('.quick-result').count(), 0)
+})
+test('workspace P1-02 a changed formula replaces its warm preview across tabs', async () => {
+  await workspace()
+  await workspaceFiles(2)
+  await page.evaluate(() => { window.files['content://test/0'].content = '$x$\n\n'.repeat(20) })
+  await openNative(0)
+  await openNative(1)
+  await openNative(0)
+  assert.equal(await page.locator('.preview .katex').count(), 20)
+  await click('编辑')
+  await editor().focus()
+  await page.keyboard.press('Control+a')
+  await page.keyboard.insertText('$y$')
+  await click('预览')
+  await openNative(1)
+  await openNative(0)
+  assert.equal(await page.locator('.preview .katex').count(), 1)
+  assert.match(await page.locator('.preview').textContent(), /y/)
+})
+
+test('workspace P1-02 dirty tabs, duplicate opens, undo and failed close', async () => {
+  await workspace()
+  await workspaceFiles(2)
+  await openNative(0)
+  await click('编辑')
+  await editor().focus()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.insertText('修改')
+  await openNative(1)
+  await openNative(0)
+  assert.equal(await page.locator('.doc-tab').count(), 2)
+  assert.match(await editor().innerText(), /修改/)
+  await editor().focus()
+  await page.keyboard.press('Control+z')
+  assert.doesNotMatch(await editor().innerText(), /修改/)
+  await page.keyboard.press('Control+Tab')
+  await page.locator('.path').filter({hasText:'文档1.md'}).waitFor()
+  await page.keyboard.press('Control+Shift+Tab')
+  await page.locator('.path').filter({hasText:'文档0.md'}).waitFor()
+  await page.keyboard.press('Control+w')
+  await click('取消')
+  await page.evaluate(() => { window.failSave=true; window.fileStates={'content://test/0':{exists:true,sha256:'v1'}} })
+  await page.keyboard.press('Control+w')
+  await click('保存并关闭')
+  await page.locator('.save-error').waitFor()
+  assert.equal(await page.locator('.doc-tab').count(),2)
+  await page.keyboard.press('Control+w')
+  await click('放弃修改')
+  await page.locator('.path').filter({hasText:'文档1.md'}).waitFor()
+})
+
+test('workspace P1-03 session order, per-tab mode, missing file, opt-out and delayed draft recovery', async () => {
+  await workspace()
+  await workspaceFiles(3)
+  for (const i of [0,1,2,0]) await openNative(i)
+  await click('编辑')
+  await page.addInitScript(() => {
+    window.files = {}
+    for (const i of [0,2]) {
+      const path = 'content://test/' + i
+      window.files[path] = { name: '文档'+i+'.md', content:'# 标题'+i, path, sha256:'v1' }
+    }
+    window.recent = [{id:'content://test/0', name:'文档0.md'}]
+  })
+  await page.reload()
+  await page.locator('.mode-edit').waitFor()
+  await page.getByText(/无法恢复/).waitFor()
+  assert.deepEqual(await page.locator('.doc-tab button:first-child').allTextContents(), ['文档0.md','文档2.md'])
+  await page.keyboard.press('Control+Tab')
+  await page.locator('.mode-preview').waitFor()
+  await click('工作区')
+  await page.getByLabel('启动时恢复文档').uncheck()
+  await page.addInitScript(() => { window.drafts={ untitled: '异常退出草稿' } })
+  await page.reload()
+  await page.locator('.draft-recovery').waitFor()
+  await click('暂不')
+  assert.doesNotMatch(await page.locator('.path').innerText(), /文档0/)
+  assert.equal(await page.evaluate(() => localStorage.getItem('mdview.workspace.session')), null)
+})
+
+test('workspace P1-05 200 headings, nested fences, duplicate jump and per-tab folding', async () => {
+  await workspace()
+  await workspaceFiles(2)
+  await page.evaluate(() => {
+    const items = Array.from({length:200}, (_,i) => (i%10===0 ? '# 章节'+i : '## 同名标题')+'\n\n内容'+i+'\n'.repeat(2))
+    window.files['content://test/0'].content = items.join('\n')+'\n~~~~\n```\n# 伪标题\n```\n~~~~'
+  })
+  await openNative(0)
+  await click('大纲')
+  assert.equal(await page.locator('.outline-item').count(), 200)
+  await page.locator('.outline-arrow').first().click()
+  assert.equal(await page.locator('.outline-item').count(), 20)
+  await page.getByLabel('筛选标题').fill('同名')
+  assert.equal(await page.locator('.outline-item').count(), 180)
+  await page.locator('.outline-link').nth(90).click()
+  await page.waitForFunction(() => document.querySelectorAll('.preview h2')[90].getBoundingClientRect().top < 200)
+  await page.getByLabel('筛选标题').fill('')
+  assert.equal(await page.locator('.outline-item').count(),20)
+  await openNative(1)
+  await openNative(0)
+  assert.equal(await page.locator('.outline-item').count(),20)
+})
+
+for (const [width,count] of [[1280,10],[360,5]]) {
+  test('workspace P1-02 loaded switch P95 on ' + width, async () => {
+    await workspace(width)
+    await workspaceFiles(count)
+    for (let i=0;i<count;i++) await openNative(i)
+    if (width===360) {
+      await click('文档 · 5')
+      assert.equal(await page.locator('.mobile-doc').count(),5)
+      await page.locator('.mobile-doc button').first().click()
+      await page.locator('.workspace-pane').waitFor({state:'hidden'})
+    }
+    const times = await page.evaluate(async count => {
+      const times = []
+      for (let i=1;i<=23;i++) {
+        const start = performance.now()
+        window.__bridgeEmit('mdview:open-path', JSON.stringify('content://test/' + (i % count)))
+        do { await new Promise(requestAnimationFrame) }
+        while (!document.querySelector('.preview h1')?.textContent.includes('标题'+(i%count)) && performance.now()-start < 1000)
+        if (performance.now()-start>=1000) throw Error('switch timed out')
+        if(i>3) times.push(performance.now()-start)
+      }
+      return times.sort((a,b)=>a-b)
+    },count)
+    console.log('switch', width, times[9], times[18])
+    assert.ok(times[18] <= 200)
+    assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth))
+  })
+}
+
+test('workspace P1-04 1000 root entries and 5000 indexed paths', async () => {
+  await workspace()
+  await page.evaluate(() => {
+    window.tree = 'D:/资料'
+    const files = n => Array.from({length:n}, (_,i)=>({name:'Paper'+i+'.md', id:n+'-'+i, directory:false}))
+    window.nodes = {'':[{id:'dir',name:'资料夹',directory:true}, ...files(999)],dir:files(4001)}
+  })
+  const start=Date.now()
+  await click('选择文件夹')
+  await page.locator('.tree-entry').first().waitFor()
+  const first=Date.now()-start
+  assert.ok(first<1000)
+  assert.equal(await page.evaluate(()=>window.lists.length),1)
+  await page.locator('.tree-entry').first().click()
+  await page.keyboard.press('Control+p')
+  await page.getByText(/5000 个结果/).waitFor()
+  const times=await page.evaluate(async()=>{
+    const field=document.querySelector('.quick input')
+    const values=[]
+    for(let i=0;i<23;i++){
+      const start=performance.now()
+      field.value='资料夹/pAPer'+(3000+i)
+      field.dispatchEvent(new Event('input',{bubbles:true}))
+      await new Promise(requestAnimationFrame)
+      if(!document.querySelector('.quick-result')?.textContent.includes(String(3000+i))) throw Error('wrong result')
+      if(i>=3)values.push(performance.now()-start)
+    }
+    return values.sort((a,b)=>a-b)
+  })
+  console.log('root',first,'search',times[9],times[18])
+  assert.ok(times[18]<=150)
+})
+
+test('workspace P1-02 busy draft, background conflicts and safe save-as', async () => {
+  await workspace()
+  await workspaceFiles(2)
+  await openNative(0)
+  await click('编辑')
+  await editor().focus()
+  await page.evaluate(()=> { window.delayDraft = true })
+  await page.keyboard.insertText('新')
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+  await page.waitForFunction(()=>!!window.finishDraft)
+  await page.evaluate(()=>window.__bridgeEmit('mdview:open-path', JSON.stringify('content://test/1')))
+  await page.waitForTimeout(70)
+  await page.evaluate(()=>window.finishDraft())
+  await page.locator('.path').filter({hasText:'文档1.md'}).waitFor({timeout:1300})
+  await page.evaluate(()=>{window.savePath='content://test/0'})
+  await click('另存为')
+  await page.locator('.status').filter({hasText:'其他标签'}).waitFor()
+  assert.equal(await page.evaluate(()=>window.saved), undefined)
+  await page.evaluate(()=>{window.fileStates={'content://test/0':{exists:true,sha256:'outside'}}})
+  await openNative(0)
+  await click('保存')
+  await page.getByRole('button',{name:'确认覆盖'}).waitFor()
+  await click('取消')
+  assert.match(await editor().innerText(), /新/)
+})
+
+test('workspace P1-03 restores paragraph, folds and the selected draft in its own tab', async () => {
+  await workspace()
+  const docs = [0,1].map(i => ({
+    path:'content://test/'+i, name:'文档'+i+'.md', sha256:'v1',
+    content: Array.from({length:70},(_,j)=>'# 大纲'+j+'\n\n## 章节'+j+'\n\n'+'正文'.repeat(50)).join('\n\n')
+  }))
+  const files=Object.fromEntries(docs.map(d=>[d.path,d]))
+  await page.evaluate(files=>{window.files=files},files)
+  await openNative(1)
+  await openNative(0)
+  await click('大纲')
+  await page.locator('.outline-arrow').first().click()
+  await page.locator('.preview h2').nth(32).evaluate(el=>el.scrollIntoView())
+  await page.waitForTimeout(420)
+  await page.addInitScript(({files,key})=>{window.files=files;window.drafts={[key]:'仅属于文档1'}},{files,key:sha1(docs[1].path)})
+  await page.reload()
+  await page.locator('.draft-recovery').waitFor()
+  assert.equal(await page.locator('.outline-item').count(),70)
+  assert.ok(await page.locator('.preview h2').nth(32).evaluate(el=>Math.abs(el.getBoundingClientRect().top-el.closest('.preview').getBoundingClientRect().top)<50))
+  await click('恢复')
+  await page.locator('.path').filter({hasText:'文档1.md'}).waitFor()
+  assert.match(await editor().textContent(),/仅属于文档1/)
+  assert.equal(await page.locator('.doc-tab').count(),2)
+  await openNative(0)
+  assert.doesNotMatch(await editor().textContent(),/仅属于文档1/)
+})
+
+test('workspace P1-02 same Android file opened through tree and picker stays in one tab',async()=>{
+  await workspace()
+  const path='content://test/tree/primary%3Aarea/document/primary%3Aarea%2Fpaper.md'
+  await page.evaluate(path=>{
+    window.files={[path]:{path,name:'paper.md',content:'原文',readonly:true}}
+    window.__bridgeEmit('mdview:open-path',JSON.stringify(path))
+  },path)
+  await page.locator('.path').filter({hasText:'paper.md'}).waitFor()
+  await page.evaluate(()=>window.__bridgeEmit('mdview:open-path',JSON.stringify('content://test/document/primary%3Aarea%2Fpaper.md')))
+  await page.waitForTimeout(50)
+  assert.equal(await page.locator('.doc-tab').count(),1)
+  assert.doesNotMatch(await page.locator('.status').innerText(),/无法读取/)
+})
 
 test('undo stays inside the current document', async () => {
   await open('A.md', 'AAA')
@@ -1081,7 +1529,14 @@ test('v0.4.0 backup restore loads editor only and preserves original encoding/ne
   await rows.first().waitFor()
   assert.equal(await rows.count(), 2)
   assert.match(await rows.first().innerText(), /15 B/)
-  await rows.first().getByRole('button', { name: '载入', exact: true }).click()
+  await rows.first().getByRole('button', { name: '对比', exact: true }).click()
+  await dialog.getByText('旧版内容', {exact:false}).first().waitFor()
+  assert.match(await dialog.innerText(), /当前磁盘内容/)
+  assert.equal(await page.evaluate(()=>window.saved),undefined)
+  await dialog.getByRole('button',{name:'取消恢复'}).click()
+  assert.match(await editor().innerText(), /当前磁盘内容/)
+  await rows.first().getByRole('button',{name:'对比'}).click()
+  await dialog.getByRole('button',{name:'确认恢复'}).click()
   await dialog.waitFor({ state: 'detached' })
   await page.locator('.status').filter({ hasText: '已载入备份' }).waitFor()
   assert.equal(await page.locator('.dirty-dot').count(), 1)
@@ -1090,8 +1545,14 @@ test('v0.4.0 backup restore loads editor only and preserves original encoding/ne
   assert.equal(await page.evaluate(p => window.fileStates[p].sha256, path), 'sha-v1')
   await page.locator('.enc').filter({ hasText: 'GB18030' }).waitFor()
   await page.locator('.newline').filter({ hasText: 'CRLF' }).waitFor()
+  await page.evaluate(p=>window.fileStates[p].sha256='changed',path)
+  await click('保存')
+  const conflict=page.locator('.conflict-modal')
+  await conflict.getByRole('button',{name:'取消',exact:true}).click()
+  assert.equal(await page.evaluate(()=>window.saved),undefined)
 
   await page.evaluate(p => {
+    window.fileStates[p].sha256='sha-v1'
     window.afterSave = ([savedPath]) => {
       window.fileStates[savedPath] = { exists: true, sha256: 'sha-new', size: 12 }
     }
@@ -1165,12 +1626,13 @@ test('v0.4.0 draft recovery discard clears only the selected draft and 暂不 ke
 test('v0.4.0 saving a restored draft still detects external changes', async () => {
   const path = 'content://test/草稿文档.md'
   const key = sha1(path)
-  const file = { name: '草稿文档.md', path, content: '磁盘原文', encoding: 'utf-8', newline: 'lf', sha256: 'sha-base' }
+  const file = { name: '草稿文档.md', draftDigest:sha1('恢复后的草稿内容'), path, content: '磁盘原文', encoding: 'utf-8', newline: 'lf', sha256: 'sha-base' }
   await page.addInitScript(({ file, key }) => {
     window.files = { [file.path]: file }
     window.previous = file
     window.recent = [{ id: file.path, name: file.name }]
     window.drafts = { [key]: '恢复后的草稿内容' }
+    localStorage.setItem('mdview.draftBase.'+key, JSON.stringify({baseline:'sha-base',content:file.draftDigest}))
     window.fileStates = { [file.path]: { exists: true, sha256: 'sha-base', size: 4 } }
   }, { file, key })
   await page.reload()
@@ -1674,8 +2136,22 @@ test('v0.4.0 P1 image gallery navigates in order with duplicates, metadata, rota
   })
   await bar.getByRole('button', { name: '复制', exact: true }).click()
   await page.locator('.status').filter({ hasText: '已复制图片' }).waitFor()
+  assert.equal(await page.evaluate(() => window.copyItems[0].items['image/png'].type), 'image/png')
   assert.equal(await page.evaluate(() => window.copyItems.length), 1)
   assert.equal(await page.evaluate(() => window.copyFetches), 0)
+  // Simulate an idle encoder that never invokes its callback.
+  await page.evaluate(() => {
+    window.copyItems = []
+    window.savedEncoder = HTMLCanvasElement.prototype.toBlob
+    HTMLCanvasElement.prototype.toBlob = () => {}
+  })
+  await bar.getByRole('button', { name: '复制', exact: true }).click()
+  await page.waitForFunction(() => window.copyItems.length === 1)
+  assert.deepEqual(await page.evaluate(async () => {
+    HTMLCanvasElement.prototype.toBlob = window.savedEncoder
+    const bitmap = await createImageBitmap(window.copyItems[0].items['image/png'])
+    return [bitmap.width, bitmap.height]
+  }), [1600, 1200])
   await page.evaluate(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -2853,6 +3329,24 @@ test('P2 long document keeps the last search hit visible and reaches the end', a
   await page.waitForFunction(() => parseFloat(document.querySelector('.progress-bar').style.width) > 99)
 })
 
+test('RC revoked SAF access keeps clean and dirty text without provider details', async () => {
+  const path = await openTracked('授权.md', '保留正文')
+  await page.evaluate(path => {
+    window.fileStateErrors = { [path]: 'Permission Denial: opening provider ProcessRecord' }
+    window.__bridgeEmit('mdview:file-changed', 'null')
+  }, path)
+  const message = page.locator('.status').filter({ hasText: '请重新授权' })
+  await message.waitFor({state:'attached', timeout:2000})
+  assert.match(await editor().innerText(), /保留正文/)
+  await editor().focus()
+  await page.keyboard.insertText('未保存')
+  await page.evaluate(() => window.__bridgeEmit('mdview:file-changed', 'null'))
+  await page.waitForTimeout(150)
+  assert.equal(await page.getByText('文件已在磁盘上被修改').count(), 0)
+  assert.match(await editor().innerText(), /未保存/)
+  assert.doesNotMatch(await page.locator('body').innerText(), /ProcessRecord/)
+})
+
 test('Android picker resume preserves an unchanged document and detects real changes', async () => {
   const path = await openTracked('授权.md', '原文')
   await page.evaluate(() => {
@@ -3126,3 +3620,201 @@ for (const label of ['导出 HTML', '导出 PDF', '打包 ZIP']) {
     assert.equal(await page.locator('.dirty-dot').count(), 1)
   })
 }
+
+test('P2-01 recursive workspace search, skipped files, precise jump and late cancellation',async()=>{
+  await workspace()
+  await workspaceFiles(1)
+  await page.evaluate(()=>{
+    window.tree='D:/目录'
+    window.nodes={'':[{name:'资料',id:'dir',directory:true}],dir:[
+      {name:'文档0.md',id:'content://test/0',directory:false},{name:'失效.md',id:'missing',directory:false}]}
+    window.files['content://test/0'].content='标题\n\n正文 WVD 中文\n'
+  })
+  await click('选择文件夹')
+  await click('全文搜索')
+  assert.equal(await page.evaluate(()=>window.scanned),undefined)
+  await page.getByLabel('工作区关键词').fill('wvd 中文')
+  await click('开始搜索')
+  await page.getByText(/跳过.*失效.md/).waitFor()
+  const hit=page.locator('.workspace-hit').first()
+  assert.match(await hit.innerText(),/资料\/文档0.md.*3/)
+  await hit.click()
+  await page.locator('.path').filter({hasText:'文档0.md'}).waitFor()
+  await page.evaluate(()=>window.pauseScan=true)
+  await click('开始搜索')
+  await page.waitForFunction(()=>!!window.finishScan)
+  await click('停止搜索')
+  await page.evaluate(()=>window.finishScan())
+  await page.waitForTimeout(310)
+  assert.equal(await page.locator('.workspace-hit').count(),0)
+})
+
+test('P2-01 1000 documents 50 MiB first result and completion',async()=>{
+  await workspace()
+  await page.evaluate(()=>{
+    window.tree='D:/资料'
+    window.nodes={'':Array.from({length:1000},(_,i)=>({name:i+'.md',id:String(i),directory:false}))}
+    window.scanText='match\n'+'a'.repeat(52423)
+  })
+  await click('选择文件夹')
+  await click('全文搜索')
+  await page.getByLabel('工作区关键词').fill('match')
+  const t=Date.now()
+  await click('开始搜索')
+  await page.locator('.workspace-hit').first().waitFor()
+  console.log('P2 first ms',Date.now()-t)
+  assert.ok(Date.now()-t<1000)
+  await page.getByText(/已读取 1000/).waitFor({timeout:20000})
+  assert.equal(await page.evaluate(()=>window.scanned.length),1000)
+})
+
+test('P2-02 bookmarks and favorites survive reload, move with text and never save',async()=>{
+  await workspace()
+  await workspaceFiles(2)
+  await openNative(0)
+  await click('收藏与书签')
+  await click('收藏当前文件')
+  await click('添加段落书签')
+  await openNative(1)
+  assert.equal(await page.evaluate(()=>window.saved),undefined)
+  await page.reload()
+  if(!await page.locator('.workspace-pane').isVisible()) await page.locator('.pane-toggle').first().click()
+  await click('收藏与书签')
+  await workspaceFiles(2)
+  await page.evaluate(()=>window.files['content://test/0'].content='前言\n\n# 标题0\n\n正文')
+  await page.locator('.saved-place').last().click()
+  await page.locator('.path').filter({hasText:'文档0.md'}).waitFor()
+  await page.locator('.status').filter({hasText:'第 3 行'}).waitFor()
+  await page.getByRole('button',{name:'删除书签'}).click()
+  await click('取消收藏')
+  assert.equal(await page.locator('.saved-place').count(),0)
+  assert.equal(await page.evaluate(()=>window.saved),undefined)
+})
+
+test('P2-04 incremental split marks update after edits and reopening find',async()=>{
+  await page.setViewportSize({width:1280,height:800})
+  await openTracked('长.md',Array.from({length:1200},(_,i)=>'段落'+i).join('\n\n'))
+  await click('分屏')
+  const marks=page.locator('.preview mark.find-hit')
+  await page.keyboard.press('Control+f')
+  await page.getByLabel('查找内容').fill('段落1199')
+  await marks.first().waitFor({state:'attached'})
+  await editor().focus()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.insertText('\n\n段落1199')
+  await page.waitForFunction(()=>document.querySelectorAll('.preview mark.find-hit').length===2)
+  await page.keyboard.press('Escape')
+  await marks.first().waitFor({state:'detached'})
+  await page.keyboard.press('Control+f')
+  await page.getByLabel('查找内容').fill('段落1199')
+  await page.waitForFunction(()=>document.querySelectorAll('.preview mark.find-hit').length===2)
+})
+
+test('P2-02 mobile drawer invalid bookmark is reported without editing',async()=>{
+  await workspace(360)
+  await workspaceFiles(1)
+  await openNative(0)
+  await click('文档 · 1')
+  await click('收藏与书签')
+  await click('添加段落书签')
+  await click('收起工作区')
+  await click('编辑')
+  await editor().focus()
+  await page.keyboard.press('Control+a')
+  await page.keyboard.insertText('新段落')
+  await click('文档 · 1')
+  await page.locator('.saved-place').click()
+  await page.locator('.status').filter({hasText:'位置已失效'}).waitFor({state:'attached'})
+  assert.match(await editor().innerText(),/新段落/)
+  assert.equal(await page.evaluate(()=>window.saved),undefined)
+})
+
+test('RC leaving workspace cancels a picker opened while dirty',async()=>{
+  await workspace()
+  await workspaceFiles(2)
+  await openNative(0)
+  await click('编辑')
+  await editor().focus()
+  await page.keyboard.insertText('保留编辑')
+  await page.evaluate(()=>{window.delayOpen=true;window.file=window.files['content://test/1']})
+  await click('打开')
+  await page.waitForFunction(()=>!!window.finishOpen)
+  await click('返回单文档模式')
+  await page.evaluate(()=>window.finishOpen())
+  await page.waitForTimeout(100)
+  assert.match(await editor().textContent(),/保留编辑/)
+  assert.equal(await page.locator('.dirty-dot').count(),1)
+})
+
+test('RC recovery keeps two independent drafts when reopening the original',async()=>{
+  const key=sha1('content://test/0')
+  await page.addInitScript(k=>{localStorage.setItem('mdview.multi','1');window.drafts={[k]:'恢复副本'}},key)
+  await page.reload()
+  await click('恢复')
+  await workspaceFiles(1)
+  await openNative(0)
+  await click('编辑')
+  await editor().focus()
+  await page.keyboard.insertText('原文件的新内容')
+  await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')))
+  await page.waitForFunction(k=>window.drafts[k]?.includes('原文件的新内容'),key)
+  assert.ok(await page.evaluate(()=>Object.values(window.drafts).includes('恢复副本')))
+})
+
+test('RC recovery detects changes made before restart and pins pending tabs first',async()=>{
+  const paths=Array.from({length:12},(_,i)=>'content://test/'+i)
+  const key=sha1(paths[0])
+  await page.addInitScript(({paths,key})=>{
+    localStorage.setItem('mdview.multi','1')
+    localStorage.setItem('mdview.workspace.session', JSON.stringify({current:paths[0],documents:paths.map(path=>({path,mode:'edit'}))}))
+    window.files=Object.fromEntries(paths.map(path=>[path,{name:path+'.md',path,content:'外部新版',sha256:'updated'}]))
+    window.fileStates={[paths[0]]:{exists:true,sha256:'updated'}}
+    window.drafts={[key]:'崩溃前的编辑'}
+  },{paths,key})
+  await page.reload()
+  await click('恢复')
+  await page.evaluate(()=>window.__bridgeEmit('mdview:file-changed','null'))
+  await page.waitForTimeout(100)
+  assert.equal(await page.getByText('文件已在磁盘上被修改').count(),0)
+  await click('保存')
+  await page.waitForTimeout(150)
+  assert.equal(await page.evaluate(()=>window.saved),undefined)
+  assert.equal(await page.locator('.conflict-modal').count(),1)
+  assert.deepEqual(await page.evaluate(()=>window.firstPins),paths)
+})
+
+test('RC Windows Save As alias cannot bypass a changed original',async()=>{
+  await page.setViewportSize({width:1280,height:800})
+  const path=await openTracked('Sample.md','原文',{path:'D:/Notes/Sample.md'})
+  await editor().focus()
+  await page.keyboard.insertText('编辑')
+  await page.evaluate(p=>{
+    window.savePath='d:/notes/sample.MD'
+    window.fileStates[p]=window.fileStates[window.savePath]={exists:true,sha256:'external'}
+  },path)
+  await click('另存为')
+  await page.locator('.conflict-modal').waitFor()
+  assert.equal(await page.evaluate(()=>window.saved),undefined)
+  await click('确认覆盖')
+  await page.waitForFunction(()=>!!window.saved)
+  assert.equal(await page.evaluate(()=>window.saved[0]),path)
+})
+
+test('RC workspace dark/light layout stays usable across viewport changes',async()=>{
+  await workspace(320)
+  await click('全文搜索')
+  for(const width of [320,360,720,1024,1536]){
+    await page.setViewportSize({width,height:640})
+    if(!await page.locator('.workspace-pane').isVisible()) await page.locator('.pane-toggle').first().click()
+    for (const colorScheme of ['dark','light']) {
+      await page.emulateMedia({colorScheme})
+      await page.waitForTimeout(60)
+      assert.ok(await page.evaluate(()=>{
+        const panel=document.querySelector('.workspace-pane')
+        const box=panel.getBoundingClientRect()
+        return document.body.scrollWidth<=innerWidth && box.left>=0 && box.right<=innerWidth &&
+          Array.from(panel.querySelectorAll('button')).filter(b=>b.offsetWidth).every(b=>b.getBoundingClientRect().right<=box.right+1)
+      }),width+' '+colorScheme)
+    }
+  }
+})

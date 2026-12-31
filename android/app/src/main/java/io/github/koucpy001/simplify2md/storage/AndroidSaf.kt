@@ -148,6 +148,12 @@ class AndroidDocumentMetadataReader(private val resolver: ContentResolver) : Doc
 
     override fun supportsWrite(uri: String): Boolean = query(uri)?.use { cursor ->
         if (!cursor.moveToFirst()) return@use false
+        // A writable provider can still be opened through a read-only workspace grant.
+        val document = Uri.parse(uri)
+        if (DocumentsContract.isTreeUri(document)) {
+            val tree = DocumentsContract.buildTreeDocumentUri(document.authority!!, DocumentsContract.getTreeDocumentId(document))
+            if (resolver.persistedUriPermissions.none { it.uri == tree && it.isWritePermission }) return@use false
+        }
         val index = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
         if (index < 0 || cursor.isNull(index)) {
             false

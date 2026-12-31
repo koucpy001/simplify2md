@@ -15,9 +15,10 @@ for (const root of ['%2e%2e', 'a%2Fb', '%5croot', '/', '/dir', 'C:/a']) {
   assert.throws(() => zipImagePath('a.jpg', root))
 }
 const source = '![a](a/图%201.png)\n![b](b/图%201.png)\n![a](a/图%201.png)'
-const files = unzipSync(packDocument('测试.md', source, new Map([
+const archive = packDocument('测试.md', source, new Map([
   ['a/图 1.png', new Uint8Array([1])], ['b/图 1.png', new Uint8Array([2])],
-])))
+]))
+const files = unzipSync(new Uint8Array(await archive.arrayBuffer()))
 assert.equal(strFromU8(files['测试.md']), source)
 assert.equal(files['a/图 1.png'][0], 1)
 assert.equal(files['b/图 1.png'][0], 2)

@@ -22,6 +22,8 @@ export function ListBackups(arg1:string):Promise<Array<main.BackupInfo>>;
 
 export function ListDrafts():Promise<Array<main.DraftInfo>>;
 
+export function ListWorkspace(arg1:string,arg2:string):Promise<Array<main.WorkspaceEntry>>;
+
 export function LoadBackup(arg1:string,arg2:string):Promise<main.BackupContent>;
 
 export function LoadDraft(arg1:string):Promise<string>;
@@ -32,7 +34,11 @@ export function OpenFile():Promise<main.OpenResult>;
 
 export function PickSavePath(arg1:string):Promise<string>;
 
+export function PickWorkspace():Promise<string>;
+
 export function ReadFileAt(arg1:string):Promise<main.OpenResult>;
+
+export function ReadWorkspaceText(arg1:string,arg2:string):Promise<string>;
 
 export function RemoveRecent(arg1:string):Promise<void>;
 
@@ -57,3 +63,5 @@ export function SetImmersive(arg1:boolean,arg2:boolean):Promise<void>;
 export function SetStartupArgs(arg1:Array<string>):Promise<void>;
 
 export function SetTitle(arg1:string):Promise<void>;
+
+export function SetWorkspaceDocuments(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;

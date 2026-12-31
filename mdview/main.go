@@ -20,6 +20,7 @@ var assets embed.FS
 func main() {
 	// Create an instance of the app structure
 	app := NewApp()
+	defer app.workspace.close()
 	app.SetStartupArgs(os.Args[1:])
 
 	// Create application with options. The single-instance lock routes later

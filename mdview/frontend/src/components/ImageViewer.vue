@@ -351,7 +351,26 @@ async function convertToPng(img: HTMLImageElement): Promise<Blob> {
   if (!ctx) throw new Error('canvas unavailable')
   ctx.drawImage(img, 0, 0)
   return await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('toBlob failed'))), 'image/png')
+    // A busy WebView can defer the idle encoder indefinitely. Keep the synchronous
+    // fallback bounded so large photos never allocate an extra base64 copy.
+    const timer = setTimeout(() => {
+      if (canvas.width * canvas.height > 2_000_000) {
+        reject(new Error('PNG encoding timed out'))
+        return
+      }
+      try {
+        const bytes = atob(canvas.toDataURL('image/png').split(',')[1])
+        if (!bytes) throw new Error('empty PNG')
+        resolve(new Blob([Uint8Array.from(bytes, c => c.charCodeAt(0))], { type: 'image/png' }))
+      } catch (error) {
+        reject(error)
+      }
+    }, canvas.width * canvas.height > 2_000_000 ? 15000 : 2000)
+    canvas.toBlob(blob => {
+      clearTimeout(timer)
+      if (blob) resolve(blob)
+      else reject(new Error('toBlob failed'))
+    }, 'image/png')
   })
 }
 

@@ -70,6 +70,19 @@ class RecentsStore(
 
     private var entries: List<RecentEntry> = AppConfigCodec.decode(files.read())
     private var currentUri: String? = null
+    private var openTabs: Set<String> = emptySet()
+    private val deferredRelease = mutableSetOf<String>()
+
+    @Synchronized
+    fun setWorkspace(active: String, paths: Set<String>) {
+        currentUri = active.takeIf { it.isNotBlank() }
+        openTabs = paths
+        val closed = deferredRelease.filter { it !in paths && it != currentUri }
+        for (uri in closed) {
+            deferredRelease.remove(uri)
+            if (entries.none { it.uri == uri }) runCatching { releaser.release(uri) }
+        }
+    }
 
     /** Most recent first. */
     @Synchronized
@@ -131,6 +144,10 @@ class RecentsStore(
     private fun releaseUnlessCurrent(uri: String) {
         // (a) never release the currently-open document; (c) release only here,
         // i.e. only for entries actually dropped from the persisted list.
+        if (uri in openTabs) {
+            deferredRelease.add(uri)
+            return
+        }
         if (uri == currentUri) return
         runCatching { releaser.release(uri) }
     }

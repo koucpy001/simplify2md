@@ -60,21 +60,35 @@ Intent 解析为纯 JVM 逻辑（`binding/IntentRouter.kt` + `IntentRouterTest` 
 
 ## `@bridge` 导出符号核对
 
-两平台导出集合必须严格相等，共 **30** 个运行时符号（类型导出不计入）：
+两平台导出集合必须严格相等，共 **34** 个运行时符号（类型导出不计入）：
 
-- **27** 个 App 函数：`OpenFile`、`SaveFile`、`PickSavePath`、`LoadImageForSrc`、`ReadFileAt`、
+- **31** 个 App 函数：`OpenFile`、`SaveFile`、`PickSavePath`、`LoadImageForSrc`、`ReadFileAt`、
   `GetRecents`、`GetStartupFile`、`RemoveRecent`、`SetDirty`、`SetTitle`、`ConfirmExit`、
   `CheckForUpdate`、`SaveDraft`、`LoadDraft`、`ListDrafts`、`ClearDraft`、`ClearRecents`、
   `GetFileState`、`CreateBackup`、`ListBackups`、`LoadBackup`、`SetImmersive`、`SaveImageAs`、
-  `RevealImage`、`SaveHtmlExport`、`SavePdfExport`、`SaveZipExport`
+  `RevealImage`、`SaveHtmlExport`、`SavePdfExport`、`SaveZipExport`、`PickWorkspace`、`ListWorkspace`、`ReadWorkspaceText`、`SetWorkspaceDocuments`
 - **+1** `EventsOn`（JS 本地事件注册表）
 - **+1** `BrowserOpenURL`（同样经 `__bridgeCall` 分派，但计入 runtime 符号）
 - **+1** `notifyBridgeReady`（独立 `__bridgeReady` 接口方法；桌面为 no-op）
 
-`27 + 1 + 1 + 1 = 30`。`SetStartupArgs` 由 Go 导出但前端从未使用，**刻意不在** JS 桥与
-`BridgeMethods.WHITELIST` 中。Kotlin 侧 `BridgeMethods.WHITELIST` 为 **28** 个可经
-`__bridgeCall` 分派的名字（27 个 App 函数 + `BrowserOpenURL`），断言见
+`31 + 1 + 1 + 1 = 34`。`SetStartupArgs` 由 Go 导出但前端从未使用，**刻意不在** JS 桥与
+`BridgeMethods.WHITELIST` 中。Kotlin 侧 `BridgeMethods.WHITELIST` 为 **32** 个可经
+`__bridgeCall` 分派的名字（31 个 App 函数 + `BrowserOpenURL`），断言见
 `android/app/src/test/.../BridgeMethodsTest.kt`。
+
+### 工作区访问（v0.5.0）
+
+通过“更多 → 文档工作区”启用抽屉。点“文档”查看、切换或关闭已打开文件。选择目录后按需加载子目录，快速打开仅搜索已枚举的路径。通过只读目录授权打开的文件走另存为。
+
+`SetWorkspaceDocuments(path, digest, paths)` 同步当前文档和已打开文档集合，清空最近记录时保留后台标签的授权，关闭已移出最近列表的标签时再释放。会话恢复只记录文档路径、视图和折叠层级，阅读位置和草稿独立管理。
+
+“更多 → 工作区授权”用系统文件夹选择器请求目录读取权限。仅支持本地 ExternalStorageProvider，持久化读取权限不等于文件可写。取消选择保留原状态；失权、离线或不支持的提供程序可关闭弹窗单独打开文件。
+
+`PickWorkspace()` 返回目录 URI。用 `ListWorkspace(root, "")` 检查首层，子目录使用返回的目录 ID。每次枚举前后校验选定树和系统授权，只返回目录和 Markdown 文件元数据，不递归或读取正文。原有图片目录授权仍使用独立选择器。
+
+`ReadWorkspaceText(root, uri)` 供用户主动全文搜索使用。校验树授权、子路径、扩展名和规范 URI，读取后复查授权，沿用 16 MiB 上限和编码探测，不更新最近记录。抽屉中还可收藏文件、添加段落书签。在“更多 → 备份与恢复”中先对比，再确认恢复。
+
+`SaveZipExport` 对超过 768 KiB 的 ZIP 逐块编码并等待确认。原生侧按传输 ID、序号和总块数校验，用应用缓存中的临时文件暂存，Android 打开后立即解除目录链接。最后一块到达并验证文件头后才打开 SAF 选择器。取消、异常和 Activity 销毁时关闭句柄，保留原文保护与非空目标检查。
 
 ### 文件保护绑定（v0.4.0 P0-02/P0-03）
 
@@ -203,7 +217,7 @@ npm run build                  # 含 vue-tsc 类型检查
 # Windows 使用 Edge，其他环境需先运行 npx playwright-core install chromium
 node --test test-editor-ui.mjs test-built-paper.mjs
 npx tsx test-mobile-ui.ts      # 期望 "MOBILE UI OK: 11/11 cases hold."
-npx tsx test-bridge-parity.ts  # 两平台 @bridge 导出集合严格相等（30 个运行时符号）
+npx tsx test-bridge-parity.ts  # 两平台 @bridge 导出集合严格相等（33 个运行时符号）
 npx tsx test-file-safety.ts    # 备份开关、冲突判定、错误提示与草稿预览纯逻辑
 npx tsx test-immersive.ts      # 沉浸阅读指标与偏好纯逻辑
 npx tsx test-math-viewer.ts    # 公式查看器缩放 / 平移 / 源码定位纯逻辑

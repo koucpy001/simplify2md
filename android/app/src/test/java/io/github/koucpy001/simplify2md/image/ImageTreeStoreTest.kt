@@ -43,6 +43,23 @@ class ImageTreeStoreTest {
     ) = ImageTreeStore(persistence, ::treeDocIdOf, ::authorityOf, maxTrees, onSessionGrant)
 
     @Test
+    fun workspaceSharesLimitWithoutEvictingOpenTabs() {
+        val old = "content://auth/tree/primary%3AOld"
+        val stale = "content://auth/tree/primary%3AStale"
+        val next = "content://auth/tree/primary%3ANew"
+        val p = FakePersistence(listOf(old, stale, next))
+        val s = store(p, maxTrees = 2)
+        s.protectDocuments(setOf("primary:Old/note.md"))
+        s.selectWorkspace(next)
+        assertEquals(listOf(stale), p.released)
+        assertTrue(p.taken.isEmpty())
+        s.registerTree("content://auth/tree/primary%3AImage", "doc")
+        assertEquals(listOf(stale), p.released)
+        s.protectDocuments(emptySet())
+        assertEquals(listOf(stale, old), p.released)
+    }
+
+    @Test
     fun registerTreePersistsAndReturnsGrant() {
         val persistence = FakePersistence()
         val grant = store(persistence).registerTree("content://auth/tree/primary%3ANotes", "doc")

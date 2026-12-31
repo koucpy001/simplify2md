@@ -118,6 +118,7 @@ class AndroidImageDocumentReader(private val resolver: ContentResolver) : ImageD
 class AndroidTreeLauncher(
     private val activity: Activity,
     private val requestCode: Int = TREE_GRANT_REQUEST_CODE,
+    private val readOnly: Boolean = false,
 ) : TreeGrantLauncher {
 
     // Written from the caller coroutine, read on the main thread in onActivityResult.
@@ -132,7 +133,7 @@ class AndroidTreeLauncher(
             // wrapped in try/catch by ImageTreeStore and degrades to session scope.
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    (if (readOnly) 0 else Intent.FLAG_GRANT_WRITE_URI_PERMISSION) or
                     Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
             )
         },

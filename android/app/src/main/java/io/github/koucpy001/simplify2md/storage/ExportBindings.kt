@@ -13,7 +13,7 @@ import org.json.JSONArray
  * (`export-busy`, `export-permission`, `export-write-failed`,
  * `export-render-failed`, `export-target-is-source`).
  */
-class ExportBindings(private val store: ExportStore) {
+class ExportBindings(private val store: ExportStore, private val transfer: ZipTransfer) {
 
     suspend fun saveHtml(defaultName: String, html: String, sourceUri: String): String =
         store.saveHtml(defaultName, html, sourceUri)
@@ -23,11 +23,16 @@ class ExportBindings(private val store: ExportStore) {
 
     fun registerOn(bridge: Bridge) {
         bridge.registerHandler(BridgeMethods.SAVE_ZIP_EXPORT) { args: JSONArray ->
-            store.saveZip(
-                args.getString(0),
-                android.util.Base64.decode(args.getString(1), android.util.Base64.NO_WRAP),
-                args.optString(2, ""),
-            )
+            if (args.length() == 4) {
+                transfer.abort(args.getString(3))
+                return@registerHandler ""
+            }
+            val bytes = android.util.Base64.decode(args.getString(1), android.util.Base64.NO_WRAP)
+            val input = if (args.length() == 3) bytes.inputStream() else {
+                transfer.push(args.getString(3), args.getInt(4), args.getInt(5), bytes)
+                    ?: return@registerHandler "next"
+            }
+            input.use { store.saveZip(args.getString(0), it, args.optString(2, "")) }
         }
         bridge.registerHandler(BridgeMethods.SAVE_HTML_EXPORT) { args: JSONArray ->
             saveHtml(

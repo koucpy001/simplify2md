@@ -3,6 +3,7 @@ package io.github.koucpy001.simplify2md.storage
 import io.github.koucpy001.simplify2md.bridge.BridgeException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
+import java.io.InputStream
 
 /** Creates a user-chosen SAF destination document; null / blank means cancelled. */
 interface ExportLauncher {
@@ -11,7 +12,7 @@ interface ExportLauncher {
 
 /** Writes the finished export bytes to the created SAF document. */
 fun interface ExportDocumentWriter {
-    fun write(uri: String, bytes: ByteArray)
+    fun write(uri: String, input: InputStream)
 }
 
 /** Renders the paginated print HTML to PDF bytes (Android WebView print adapter). */
@@ -37,17 +38,20 @@ class ExportStore(
     private val lock = Mutex()
 
     suspend fun saveHtml(defaultName: String, html: String, sourceUri: String): String {
-        return saveBytes(defaultName, "html", "text/html", html.toByteArray(Charsets.UTF_8), sourceUri)
+        return saveStream(defaultName, "html", "text/html", html.byteInputStream(), sourceUri)
     }
 
-    suspend fun saveZip(defaultName: String, data: ByteArray, sourceUri: String): String {
-        if (data.size < 4 || !data.copyOfRange(0, 4).contentEquals(byteArrayOf(80, 75, 3, 4))) {
+    suspend fun saveZip(defaultName: String, input: InputStream, sourceUri: String): String {
+        val data = input.buffered()
+        data.mark(4)
+        if (data.read() != 80 || data.read() != 75 || data.read() != 3 || data.read() != 4) {
             throw BridgeException("export-write-failed", "ZIP 数据无效")
         }
-        return saveBytes(defaultName, "zip", "application/zip", data, sourceUri)
+        data.reset()
+        return saveStream(defaultName, "zip", "application/zip", data, sourceUri)
     }
 
-    private suspend fun saveBytes(defaultName: String, ext: String, mime: String, data: ByteArray, sourceUri: String): String {
+    private suspend fun saveStream(defaultName: String, ext: String, mime: String, data: InputStream, sourceUri: String): String {
         if (!lock.tryLock()) throw BridgeException("export-busy", "export-busy: 导出正在进行中")
         return try {
             val name = sanitizeExportName(defaultName, ext)
@@ -86,7 +90,7 @@ class ExportStore(
             val uri = launcher.createDocument(name, "application/pdf") ?: return ""
             if (uri.isBlank()) return ""
             if (isSourceTarget(uri, sourceUri)) throw targetIsSource()
-            writeBytes(uri, pdf)
+            writeBytes(uri, pdf.inputStream())
             uri
         } finally {
             lock.unlock()
@@ -109,7 +113,7 @@ class ExportStore(
         "export-target-is-source: 不能覆盖 Markdown 原文件",
     )
 
-    private fun writeBytes(uri: String, bytes: ByteArray) {
+    private fun writeBytes(uri: String, bytes: InputStream) {
         try {
             writer.write(uri, bytes)
         } catch (e: SecurityException) {

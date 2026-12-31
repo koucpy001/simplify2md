@@ -1,4 +1,4 @@
-import { strToU8, zipSync } from 'fflate'
+import { strToU8, Zip, ZipPassThrough } from 'fflate'
 
 function safeEntry(path: string): string {
   const parts = path.replace(/\\/g, '/').split('/').filter(p => p !== '.')
@@ -23,8 +23,13 @@ export function zipImagePath(src: string, root: string): string {
   return safeEntry(base.replace(/\/$/, '') + '/' + relative)
 }
 
-export function packDocument(name: string, source: string, images: Map<string, Uint8Array>): Uint8Array {
-  const files: Record<string, Uint8Array> = Object.create(null)
+export function packDocument(name: string, source: string, images: Map<string, Uint8Array>): Blob {
+  // Keep stored image chunks separate until the browser creates the Blob.
+  const parts: BlobPart[] = []
+  const zip = new Zip((error, data) => {
+    if (error) throw error
+    parts.push(data as Uint8Array<ArrayBuffer>)
+  })
   const seen = new Set<string>()
   const directories = new Set<string>()
   const add = (path: string, bytes: Uint8Array) => {
@@ -37,10 +42,24 @@ export function packDocument(name: string, source: string, images: Map<string, U
       directories.add(parent)
     }
     seen.add(key)
-    files[entry] = bytes
+    const file = new ZipPassThrough(entry)
+    zip.add(file)
+    file.push(bytes, true)
   }
   add(name, strToU8(source))
   for (const [path, data] of images) add(path, data)
-  // Linked images are normally already compressed. Store their bytes unchanged.
-  return zipSync(files, { level: 0 })
+  zip.end()
+  return new Blob(parts, { type: 'application/zip' })
+}
+
+export function archiveBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(reader.error)
+    reader.onload = () => {
+      const url = reader.result as string
+      resolve(url.slice(url.indexOf(',') + 1))
+    }
+    reader.readAsDataURL(blob)
+  })
 }
